@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 
 BaseRenderer *gRenderer = nullptr;
 static RendererQ2 *gRendererQ2 = nullptr;
