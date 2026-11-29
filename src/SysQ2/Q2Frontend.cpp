@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The N64 player's front end on the Shanling Q2 (Q2 Pod card app): the ROM list,
+// the in-game menu, the Q2's controls and Q2 Devices controllers, and the main loop
+// around Daedalus' System_Open / CPU_Run / System_Close.
+#include "Base/Types.h"
+
+#include "SysQ2/Q2Frontend.h"
+#include "SysQ2/RendererQ2.h"
+#include "SysQ2/q2_platform.h"
+
+#include "Core/CPU.h"
+#include "Core/ROM.h"
+#include "Core/Save.h"
+#ifdef DAEDALUS_ENABLE_DYNAREC
+#include "DynaRec/FragmentCache.h"
+#endif
+#include "Interface/ConfigOptions.h"
+#include "Interface/Preferences.h"
+#include "Interface/RomDB.h"
+#include "System/SystemInit.h"
+#include "Ultra/ultra_os.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <pthread.h>
+#include <unistd.h>
+#include <vector>
+
+#include "SysQ2/font.h"
+
+namespace fs = std::filesystem;
+
+extern EFrameskipValue gFrameskipValue;
+extern bool gFrameskipActive;
+
+namespace
+{
+// ---- colours (flat, dark, like Q2 Pod's own lists) ----------------------------------
+const u32 kBackground = 0x0b0b0d, kPanel = 0x1c1c20, kText = 0xf2f2f2, kDim = 0x8c8c94;
+const u32 kAccent = 0x3a7bd5, kAccentText = 0xffffff, kOverlay = 0x2a2a30, kOverlayOn = 0x3a7bd5;
+const u32 kCYellow = 0xe6b422;
+
+const int kW = Q2_WIDTH, kH = Q2_HEIGHT;
+const int kGameW = 320, kGameH = 240;
+
+uint64_t NowMs() { return q2_clock_ns() / 1000000ull; }
+
+// ---- paths and settings -----------------------------------------------------------
+fs::path gAppDir, gDataDir, gRomDir, gStateDir;
+
+struct Settings
+{
+	int screen = 0;      // 0 original 1:1, 1 large (fit width)
+	int filter = 0;      // 0 point, 1 bilinear
+	int frameskip = 1;   // FV_DISABLED, FV_AUTO1, FV_AUTO2, FV_1.. (see RomPreferences.h)
+	int slot = 0;
+	int wheel = 0;       // 0: wheel turns C-left/C-right, 1: wheel steers the stick
+	std::string last_rom;
+} gSettings;
+
+void LoadSettings()
+{
+	std::ifstream in(gDataDir / "settings.ini");
+	std::string line;
+	while (std::getline(in, line))
+	{
+		auto eq = line.find('=');
+		if (eq == std::string::npos) continue;
+		std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+		int n = atoi(v.c_str());
+		if (k == "screen") gSettings.screen = std::clamp(n, 0, 1);
+		else if (k == "filter") gSettings.filter = std::clamp(n, 0, 1);
+		else if (k == "frameskip") gSettings.frameskip = std::clamp(n, 0, 4);
+		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
+		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
+		else if (k == "last") gSettings.last_rom = v;
+	}
+}
+
+void SaveSettings()
+{
+	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
+	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nlast=" << gSettings.last_rom << "\n";
+}
+
+void ApplySettings()
+{
+	gFrameskipValue = (EFrameskipValue)gSettings.frameskip;
+	gGlobalPreferences.ForceLinearFilter = gSettings.filter != 0;
+}
+
+// ---- drawing ------------------------------------------------------------------------
+u32 *gCanvas;
+
+inline u32 Mix(u32 a, u32 b, unsigned w)   // w: 0..256, weight of b
+{
+	u32 rb = ((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8;
+	u32 g = ((a & 0x00ff00) * (256 - w) + (b & 0x00ff00) * w) >> 8;
+	return (rb & 0xff00ff) | (g & 0x00ff00);
+}
+
+void FillRect(int x, int y, int w, int h, u32 c, unsigned alpha = 256)
+{
+	int x0 = std::max(x, 0), y0 = std::max(y, 0), x1 = std::min(x + w, kW), y1 = std::min(y + h, kH);
+	for (int yy = y0; yy < y1; ++yy)
+	{
+		u32 *row = gCanvas + yy * kW;
+		for (int xx = x0; xx < x1; ++xx) row[xx] = alpha >= 256 ? c : Mix(row[xx], c, alpha);
+	}
+}
+
+void FillRound(int x, int y, int w, int h, int r, u32 c, unsigned alpha = 256)
+{
+	r = std::min({r, w / 2, h / 2});
+	for (int yy = 0; yy < h; ++yy)
+	{
+		int inset = 0;
+		int dy = yy < r ? r - yy : (yy >= h - r ? yy - (h - r - 1) : 0);
+		if (dy) inset = r - (int)sqrtf((float)(r * r - dy * dy));
+		FillRect(x + inset, y + yy, w - 2 * inset, 1, c, alpha);
+	}
+}
+
+void FillCircle(int cx, int cy, int r, u32 c, unsigned alpha = 256) { FillRound(cx - r, cy - r, 2 * r, 2 * r, r, c, alpha); }
+
+int GlyphIndex(unsigned char ch) { return ch < 32 || ch > 126 ? '?' - 32 : ch - 32; }
+
+template <int H, int S>
+void DrawGlyph(int x, int y, const unsigned char (&mask)[H][S], u32 ink, int right)
+{
+	for (int row = 0; row < H; ++row)
+	{
+		int yy = y + row;
+		if (yy < 0 || yy >= kH) continue;
+		for (int col = 0; col < S * 2; ++col)
+		{
+			int xx = x + col;
+			if (xx < 0 || xx >= right || xx >= kW) continue;
+			unsigned a = (mask[row][col / 2] >> (4 * (col & 1))) & 15u;
+			if (!a) continue;
+			u32 *p = gCanvas + yy * kW + xx;
+			*p = a == 15 ? ink : Mix(*p, ink, a * 17);
+		}
+	}
+}
+
+// size 16 or 20. Returns the text width.
+int TextWidth(const char *s, int size)
+{
+	const unsigned char *adv = size >= 20 ? advance_20 : advance;
+	int w = 0;
+	for (; *s; ++s) w += adv[GlyphIndex((unsigned char)*s)];
+	return w;
+}
+
+void Text(int x, int y, const char *s, u32 ink, int size = 16, int right = kW)
+{
+	for (; *s; ++s)
+	{
+		int g = GlyphIndex((unsigned char)*s);
+		int adv = size >= 20 ? advance_20[g] : advance[g];
+		if (x + adv > right) break;
+		if (size >= 20) DrawGlyph(x, y, glyphs_20[g], ink, right);
+		else DrawGlyph(x, y, glyphs[g], ink, right);
+		x += adv;
+	}
+}
+
+void TextCentred(int cx, int y, const char *s, u32 ink, int size = 16)
+{
+	Text(cx - TextWidth(s, size) / 2, y, s, ink, size);
+}
+
+// ---- input -----------------------------------------------------------------------
+enum { K_RETURN, K_PLAY, K_PREV, K_NEXT, K_CENTRE, K_COUNT };
+
+struct Input
+{
+	bool key[K_COUNT] = {};
+	uint64_t key_down_at[K_COUNT] = {};
+	unsigned pressed = 0, released = 0;   // edges since the last Take (bits of K_*)
+	int wheel = 0;                        // travel since the last Take
+	// touch
+	bool touching = false;
+	int tx = 0, ty = 0, tx0 = 0, ty0 = 0;
+	bool tap = false;                     // a touch went up since the last Take
+	int tap_x = 0, tap_y = 0;
+	bool touch_began = false;
+	// controller
+	unsigned pad = 0, pad_pressed = 0;
+	int lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+	uint64_t pad_seen_ms = 0;
+	// wheel as C-buttons / stick
+	int wheel_dir = 0;
+	uint64_t wheel_until = 0;
+	float wheel_stick = 0.f;
+} gIn;
+
+bool PadPresent() { return gIn.pad_seen_ms && NowMs() - gIn.pad_seen_ms < 30000; }
+
+int KeyId(int code)
+{
+	switch (code)
+	{
+	case Q2_KEY_RETURN: return K_RETURN;
+	case Q2_KEY_PLAY: return K_PLAY;
+	case Q2_KEY_PREVIOUS: case 172: return K_PREV;
+	case Q2_KEY_NEXT: case 173: return K_NEXT;
+	case Q2_KEY_CENTRE: return K_CENTRE;
+	}
+	return -1;
+}
+
+void PumpEvents()
+{
+	Q2Event e;
+	const uint64_t now = NowMs();
+	while (q2_event(&e))
+	{
+		switch (e.kind)
+		{
+		case 'k':
+		{
+			int id = KeyId(e.x);
+			if (id < 0) break;
+			bool down = e.action == 'd';
+			if (down && !gIn.key[id]) { gIn.pressed |= 1u << id; gIn.key_down_at[id] = now; }
+			if (!down && gIn.key[id]) gIn.released |= 1u << id;
+			gIn.key[id] = down;
+			break;
+		}
+		case 'w':
+			gIn.wheel += e.x;
+			break;
+		case 't':
+			if (e.action == 'd')
+			{
+				gIn.touching = true;
+				gIn.touch_began = true;
+				gIn.tx = gIn.tx0 = e.x;
+				gIn.ty = gIn.ty0 = e.y;
+			}
+			else if (e.action == 'm' && gIn.touching)
+			{
+				gIn.tx = e.x;
+				gIn.ty = e.y;
+			}
+			else if (e.action == 'u' && gIn.touching)
+			{
+				gIn.touching = false;
+				gIn.tap = true;
+				gIn.tap_x = e.x >= 0 ? e.x : gIn.tx;
+				gIn.tap_y = e.y >= 0 ? e.y : gIn.ty;
+			}
+			q2_touch_activity();
+			break;
+		case 'p':
+		{
+			const Q2Pad *p = q2_pad();
+			gIn.pad_pressed |= p->buttons & ~gIn.pad;
+			gIn.pad = p->buttons;
+			gIn.lx = p->lx; gIn.ly = p->ly; gIn.rx = p->rx; gIn.ry = p->ry; gIn.lt = p->lt; gIn.rt = p->rt;
+			if (p->connected) gIn.pad_seen_ms = now;
+			break;
+		}
+		}
+	}
+	q2_audio_service();
+}
+
+// Menu navigation from any source: +1/-1 steps, select, back.
+struct Nav { int step = 0; bool select = false, back = false; bool tap = false; int tap_x = 0, tap_y = 0; };
+
+uint64_t gNavRepeatAt;
+Nav TakeNav()
+{
+	Nav n;
+	const uint64_t now = NowMs();
+	// The wheel: 200 units per turn, about 12 steps per turn.
+	static int wheel_acc;
+	wheel_acc += gIn.wheel;
+	gIn.wheel = 0;
+	while (wheel_acc >= 16) { ++n.step; wheel_acc -= 16; }
+	while (wheel_acc <= -16) { --n.step; wheel_acc += 16; }
+	if (gIn.pressed & (1u << K_NEXT)) ++n.step;
+	if (gIn.pressed & (1u << K_PREV)) --n.step;
+	if (gIn.pressed & (1u << K_CENTRE)) n.select = true;
+	if (gIn.released & (1u << K_RETURN)) n.back = true;
+	if (gIn.released & (1u << K_PLAY)) n.select = true;
+	// Controller: D-pad / stick with repeat, A select, B back.
+	unsigned dir = gIn.pad & (PAD_UP | PAD_DOWN);
+	if (gIn.ly < -16000) dir |= PAD_UP;
+	if (gIn.ly > 16000) dir |= PAD_DOWN;
+	unsigned dir_pressed = gIn.pad_pressed & (PAD_UP | PAD_DOWN);
+	if (dir_pressed) { gNavRepeatAt = now + 380; n.step += (dir_pressed & PAD_DOWN) ? 1 : -1; }
+	else if (dir && now >= gNavRepeatAt) { gNavRepeatAt = now + 90; n.step += (dir & PAD_DOWN) ? 1 : -1; }
+	if (gIn.pad_pressed & (PAD_A | PAD_MENU)) n.select = true;
+	if (gIn.pad_pressed & (PAD_B | PAD_VIEW)) n.back = true;
+	if (gIn.tap) { n.tap = true; n.tap_x = gIn.tap_x; n.tap_y = gIn.tap_y; }
+	gIn.pressed = gIn.released = 0;
+	gIn.pad_pressed = 0;
+	gIn.tap = false;
+	gIn.touch_began = false;
+	return n;
+}
+
+void ClearInput()
+{
+	gIn.pressed = gIn.released = 0;
+	gIn.pad_pressed = 0;
+	gIn.wheel = 0;
+	gIn.tap = gIn.touch_began = false;
+}
+
+// ---- touch controls (no controller) -------------------------------------------------
+// The game picture sits at the top; the strip below holds C buttons, L, R, Start and
+// the player's menu. The firmware reports one touch point at a time, so a touch that
+// lands on the picture is an analogue stick centred where it landed.
+struct TouchButton { int x, y, w, h; u16 n64; const char *label; bool round; };
+enum { TB_MENU = 0xffff };
+const TouchButton kTouchButtons[] = {
+	{301, 242, 26, 24, U_CBUTTONS, "", true},
+	{301, 290, 26, 24, D_CBUTTONS, "", true},
+	{275, 266, 26, 24, L_CBUTTONS, "", true},
+	{327, 266, 26, 24, R_CBUTTONS, "", true},
+	{118, 248, 56, 26, L_TRIG, "L", false},
+	{180, 248, 56, 26, R_TRIG, "R", false},
+	{118, 284, 56, 26, Z_TRIG, "Z", false},
+	{180, 284, 56, 26, START_BUTTON, "START", false},
+	{6, 290, 52, 24, TB_MENU, "MENU", false},
+};
+const int kStickRadius = 44;
+
+bool InGameArea(int x, int y, int gx, int gy) { return x >= gx && x < gx + kGameW && y >= gy && y < gy + kGameH; }
+
+int HitTouchButton(int x, int y)
+{
+	for (int i = 0; i < (int)(sizeof kTouchButtons / sizeof kTouchButtons[0]); ++i)
+	{
+		const TouchButton &b = kTouchButtons[i];
+		if (x >= b.x - 6 && x < b.x + b.w + 6 && y >= b.y - 4 && y < b.y + b.h + 4) return i;
+	}
+	return -1;
+}
+
+bool UseTouchLayout() { return !PadPresent(); }
+
+void GamePicturePos(int *gx, int *gy)
+{
+	*gx = (kW - kGameW) / 2;
+	*gy = UseTouchLayout() ? 0 : (kH - kGameH) / 2;
+}
+
+bool gMenuRequested;
+
+// ---- N64 pad ---------------------------------------------------------------------
+s8 StickAxis(int v, int dead = 7000)
+{
+	int a = std::abs(v);
+	if (a < dead) return 0;
+	float f = (float)(a - dead) / (32767.f - dead);
+	int out = (int)(f * 80.f + 0.5f);
+	out = std::min(out, 80);
+	return (s8)(v < 0 ? -out : out);
+}
+
+void BuildN64Pad(u16 *buttons, s8 *sx, s8 *sy)
+{
+	u16 b = 0;
+	int x = 0, y = 0;
+	const uint64_t now = NowMs();
+
+	// The Q2's own buttons.
+	if (gIn.key[K_CENTRE]) b |= A_BUTTON;
+	if (gIn.key[K_PLAY]) b |= B_BUTTON;
+	if (gIn.key[K_PREV]) b |= Z_TRIG;
+	if (gIn.key[K_NEXT]) b |= R_TRIG;
+	if (gIn.key[K_RETURN]) b |= START_BUTTON;
+
+	// The wheel: C-left/C-right pulses, or steering.
+	if (gIn.wheel)
+	{
+		if (gSettings.wheel == 0)
+		{
+			gIn.wheel_dir = gIn.wheel > 0 ? 1 : -1;
+			gIn.wheel_until = now + 110 + std::min(std::abs(gIn.wheel) * 3, 120);
+		}
+		else
+		{
+			gIn.wheel_stick = std::clamp(gIn.wheel_stick + gIn.wheel * 2.5f, -80.f, 80.f);
+		}
+		gIn.wheel = 0;
+	}
+	if (gSettings.wheel == 0)
+	{
+		if (gIn.wheel_dir && now < gIn.wheel_until) b |= gIn.wheel_dir > 0 ? R_CBUTTONS : L_CBUTTONS;
+		else gIn.wheel_dir = 0;
+	}
+	else
+	{
+		x += (int)gIn.wheel_stick;
+		gIn.wheel_stick *= 0.86f;   // eases back to centre
+	}
+
+	// Touch: one point, so either a stick or a button.
+	if (gIn.touching && UseTouchLayout())
+	{
+		int gx, gy;
+		GamePicturePos(&gx, &gy);
+		int hit = HitTouchButton(gIn.tx0, gIn.ty0);
+		if (hit >= 0)
+		{
+			if (kTouchButtons[hit].n64 == TB_MENU) { if (gIn.touch_began) gMenuRequested = true; }
+			else b |= kTouchButtons[hit].n64;
+		}
+		else if (InGameArea(gIn.tx0, gIn.ty0, gx, gy) || gIn.ty0 >= kGameH)
+		{
+			float dx = (float)(gIn.tx - gIn.tx0), dy = (float)(gIn.ty - gIn.ty0);
+			float len = sqrtf(dx * dx + dy * dy);
+			if (len > kStickRadius) { dx *= kStickRadius / len; dy *= kStickRadius / len; }
+			x += (int)(dx * 80.f / kStickRadius);
+			y += (int)(-dy * 80.f / kStickRadius);
+		}
+	}
+	gIn.touch_began = false;
+
+	// A Q2 Devices controller: Xbox layout to N64.
+	if (gIn.pad_seen_ms)
+	{
+		const unsigned p = gIn.pad;
+		if (p & PAD_A) b |= A_BUTTON;
+		if (p & (PAD_B | PAD_X)) b |= B_BUTTON;
+		if (p & PAD_Y) b |= Z_TRIG;
+		if (p & PAD_LB) b |= L_TRIG;
+		if (p & PAD_RB) b |= R_TRIG;
+		if (p & PAD_MENU) b |= START_BUTTON;
+		if (p & PAD_UP) b |= U_JPAD;
+		if (p & PAD_DOWN) b |= D_JPAD;
+		if (p & PAD_LEFT) b |= L_JPAD;
+		if (p & PAD_RIGHT) b |= R_JPAD;
+		if (gIn.lt > 400) b |= Z_TRIG;
+		if (gIn.rt > 400) b |= R_TRIG;
+		if (gIn.rx < -16000) b |= L_CBUTTONS;
+		if (gIn.rx > 16000) b |= R_CBUTTONS;
+		if (gIn.ry < -16000) b |= U_CBUTTONS;
+		if (gIn.ry > 16000) b |= D_CBUTTONS;
+		x += StickAxis(gIn.lx);
+		y -= StickAxis(gIn.ly);   // Devices' y rises down, the N64's rises up
+		if (gIn.pad_pressed & PAD_VIEW) gMenuRequested = true;
+		gIn.pad_pressed = 0;
+	}
+	*buttons = b;
+	*sx = (s8)std::clamp(x, -80, 80);
+	*sy = (s8)std::clamp(y, -80, 80);
+}
+
+void DrawTouchOverlay(u16 held)
+{
+	if (!UseTouchLayout()) return;
+	FillRect(0, kGameH, kW, kH - kGameH, kBackground);
+	for (const TouchButton &b : kTouchButtons)
+	{
+		bool on = b.n64 != TB_MENU && (held & b.n64);
+		if (b.round)
+		{
+			FillCircle(b.x + b.w / 2, b.y + b.h / 2, b.h / 2 + 1, on ? kCYellow : 0x4a3f14);
+			// a small arrow-ish dot to tell the four apart
+			int cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+			int dx = b.n64 == L_CBUTTONS ? -4 : b.n64 == R_CBUTTONS ? 4 : 0;
+			int dy = b.n64 == U_CBUTTONS ? -4 : b.n64 == D_CBUTTONS ? 4 : 0;
+			FillCircle(cx + dx, cy + dy, 3, on ? 0x201a05 : kCYellow);
+		}
+		else
+		{
+			FillRound(b.x, b.y, b.w, b.h, 8, on ? kOverlayOn : kOverlay);
+			TextCentred(b.x + b.w / 2, b.y + (b.h - 17) / 2, b.label, kText);
+		}
+	}
+	// The stick, where the finger landed.
+	if (gIn.touching && HitTouchButton(gIn.tx0, gIn.ty0) < 0)
+	{
+		int dx = gIn.tx - gIn.tx0, dy = gIn.ty - gIn.ty0;
+		float len = sqrtf((float)(dx * dx + dy * dy));
+		if (len > kStickRadius) { dx = (int)(dx * kStickRadius / len); dy = (int)(dy * kStickRadius / len); }
+		FillCircle(gIn.tx0, gIn.ty0, kStickRadius, 0xffffff, 40);
+		FillCircle(gIn.tx0 + dx, gIn.ty0 + dy, 16, 0xffffff, 110);
+	}
+	else
+	{
+		Text(66, 290, "Drag on", kDim, 16, 116);
+		Text(66, 304, "the game", kDim, 16, 116);
+	}
+}
+
+// ---- showing the game ------------------------------------------------------------
+u16 gLastHeld;
+int gLastFrameW = kGameW, gLastFrameH = kGameH;
+std::vector<u32> gLastFrame(kGameW * kGameH);
+
+void ComposeGame(const u32 *pixels, int w, int h)
+{
+	int gx, gy;
+	GamePicturePos(&gx, &gy);
+	if (gSettings.screen == 1 && !UseTouchLayout())
+	{
+		// Large: scale to the full width (375 x 281).
+		const int dw = kW, dh = h * kW / w, oy = (kH - dh) / 2;
+		FillRect(0, 0, kW, oy, 0);
+		FillRect(0, oy + dh, kW, kH - oy - dh, 0);
+		static int xmap[kW];
+		for (int x = 0; x < dw; ++x) xmap[x] = x * w / dw;
+		for (int y = 0; y < dh; ++y)
+		{
+			const u32 *src = pixels + (y * h / dh) * w;
+			u32 *dst = gCanvas + (oy + y) * kW;
+			for (int x = 0; x < dw; ++x) dst[x] = src[xmap[x]];
+		}
+		return;
+	}
+	FillRect(0, 0, kW, kH, 0);
+	for (int y = 0; y < std::min(h, kH - gy); ++y)
+		memcpy(gCanvas + (gy + y) * kW + gx, pixels + y * w, sizeof(u32) * std::min(w, kW - gx));
+}
+
+// ---- menus ----------------------------------------------------------------------------
+struct MenuRow { std::string label, value; };
+
+// Draws a list panel; returns the row a tap landed on, or -1.
+int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, int *scroll, int top, int bottom,
+             int tap_x, int tap_y, bool tapped)
+{
+	const int row_h = 34;
+	Text(16, top, title, kText, 20);
+	const int list_top = top + 32;
+	const int visible = std::max(1, (bottom - list_top) / row_h);
+	if (selected < *scroll) *scroll = selected;
+	if (selected >= *scroll + visible) *scroll = selected - visible + 1;
+	*scroll = std::clamp(*scroll, 0, std::max(0, (int)rows.size() - visible));
+	int hit = -1;
+	for (int i = 0; i < visible && *scroll + i < (int)rows.size(); ++i)
+	{
+		const int idx = *scroll + i, y = list_top + i * row_h;
+		const bool sel = idx == selected;
+		if (sel) FillRound(8, y, kW - 16, row_h - 4, 8, kAccent);
+		const MenuRow &r = rows[idx];
+		const int value_w = r.value.empty() ? 0 : TextWidth(r.value.c_str(), 16) + 12;
+		Text(20, y + 7, r.label.c_str(), sel ? kAccentText : kText, 16, kW - 20 - value_w);
+		if (!r.value.empty()) Text(kW - 20 - value_w + 12, y + 7, r.value.c_str(), sel ? kAccentText : kDim);
+		if (tapped && tap_y >= y && tap_y < y + row_h && tap_x >= 8 && tap_x < kW - 8) hit = idx;
+	}
+	if ((int)rows.size() > visible)
+	{
+		// scroll bar
+		const int track = visible * row_h - 4;
+		const int bar = std::max(16, track * visible / (int)rows.size());
+		const int pos = (track - bar) * *scroll / std::max(1, (int)rows.size() - visible);
+		FillRound(kW - 5, list_top + pos, 3, bar, 1, kDim);
+	}
+	return hit;
+}
+
+const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
+
+// The in-game menu. Returns false when the player quits the game.
+bool RunGameMenu()
+{
+	q2_audio_reset();
+	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_SCREEN, R_FILTER, R_WHEEL, R_QUIT, R_COUNT };
+	int selected = 0, scroll = 0;
+	std::vector<u32> frozen(gCanvas, gCanvas + kW * kH);
+	std::string status;
+	ClearInput();
+	for (;;)
+	{
+		if (q2_quitting) return false;
+		PumpEvents();
+		Nav nav = TakeNav();
+		selected = std::clamp(selected + nav.step, 0, R_COUNT - 1);
+
+		std::vector<MenuRow> rows(R_COUNT);
+		char slot[16];
+		snprintf(slot, sizeof slot, "%d", gSettings.slot + 1);
+		rows[R_RESUME] = {"Resume", ""};
+		rows[R_SAVE] = {"Save state", ""};
+		rows[R_LOAD] = {"Load state", ""};
+		rows[R_SLOT] = {"State slot", slot};
+		rows[R_SPEED] = {"Frame skip", kFrameskipNames[gSettings.frameskip]};
+		rows[R_SCREEN] = {"Screen", gSettings.screen ? "Large" : "Original"};
+		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
+		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
+		rows[R_QUIT] = {"Quit game", ""};
+
+		memcpy(gCanvas, frozen.data(), frozen.size() * sizeof(u32));
+		FillRect(0, 0, kW, kH, kBackground, 225);
+		int hit = DrawList(g_ROM.settings.GameName.empty() ? "N64" : g_ROM.settings.GameName.c_str(), rows, selected,
+		                   &scroll, 8, kH - 26, nav.tap_x, nav.tap_y, nav.tap);
+		if (!status.empty()) TextCentred(kW / 2, kH - 22, status.c_str(), kDim);
+		q2_present();
+
+		if (hit >= 0) { selected = hit; nav.select = true; }
+		if (nav.back) { ClearInput(); return true; }
+		if (!nav.select) { q2_wait(q2_clock_ns() + 33000000ull); continue; }
+		const fs::path state = gStateDir / (g_ROM.mFileName.stem().string() + ".ss" + std::to_string(gSettings.slot));
+		switch (selected)
+		{
+		case R_RESUME: ClearInput(); return true;
+		case R_SAVE:
+			CPU_RequestSaveState(state);
+			ClearInput();
+			return true;
+		case R_LOAD:
+			if (fs::exists(state)) { CPU_RequestLoadState(state); ClearInput(); return true; }
+			status = "No state in this slot";
+			break;
+		case R_SLOT: gSettings.slot = (gSettings.slot + 1) % 10; break;
+		case R_SPEED: gSettings.frameskip = (gSettings.frameskip + 1) % 5; ApplySettings(); break;
+		case R_SCREEN: gSettings.screen ^= 1; break;
+		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
+		case R_WHEEL: gSettings.wheel ^= 1; break;
+		case R_QUIT: return false;
+		}
+		SaveSettings();
+	}
+}
+
+// ---- ROM list ----------------------------------------------------------------------
+struct Rom { fs::path path; std::string name; };
+
+std::vector<Rom> ScanRoms()
+{
+	std::vector<Rom> roms;
+	std::error_code ec;
+	for (const fs::path &dir : {gRomDir, gDataDir.parent_path() / "n64"})
+	{
+		for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+		{
+			if (!it->is_regular_file(ec)) continue;
+			std::string ext = it->path().extension().string();
+			std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+			if (ext != ".z64" && ext != ".n64" && ext != ".v64") continue;
+			if (it->path().filename().string()[0] == '.') continue;
+			roms.push_back({it->path(), it->path().stem().string()});
+		}
+		ec.clear();
+	}
+	std::sort(roms.begin(), roms.end(), [](const Rom &a, const Rom &b) { return strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
+	return roms;
+}
+
+// Returns the ROM to play, or an empty path to leave the app.
+fs::path RunRomList()
+{
+	std::vector<Rom> roms = ScanRoms();
+	int selected = 0, scroll = 0;
+	for (size_t i = 0; i < roms.size(); ++i)
+		if (roms[i].path.filename().string() == gSettings.last_rom) selected = (int)i;
+	ClearInput();
+	q2_audio_reset();
+	for (;;)
+	{
+		if (q2_quitting) return {};
+		PumpEvents();
+		Nav nav = TakeNav();
+		if (!roms.empty()) selected = std::clamp(selected + nav.step, 0, (int)roms.size() - 1);
+
+		FillRect(0, 0, kW, kH, kBackground);
+		if (roms.empty())
+		{
+			Text(16, 8, "N64", kText, 20);
+			TextCentred(kW / 2, 120, "No games yet", kText, 20);
+			TextCentred(kW / 2, 156, "Copy .z64, .n64 or .v64 ROMs to", kDim);
+			TextCentred(kW / 2, 176, "q2-n64/ROMs on the card.", kDim);
+			q2_present();
+			if (nav.back) return {};
+			q2_wait(q2_clock_ns() + 250000000ull);
+			if (nav.select || nav.tap) roms = ScanRoms();
+			continue;
+		}
+		std::vector<MenuRow> rows;
+		rows.reserve(roms.size());
+		for (const Rom &r : roms) rows.push_back({r.name, ""});
+		int hit = DrawList("N64", rows, selected, &scroll, 8, kH - 22, nav.tap_x, nav.tap_y, nav.tap);
+		TextCentred(kW / 2, kH - 20, PadPresent() ? "Controller connected" : "Centre plays  -  hold Return to leave", kDim);
+		q2_present();
+		if (hit >= 0) { selected = hit; nav.select = true; }
+		if (nav.back) return {};
+		if (nav.select)
+		{
+			gSettings.last_rom = roms[selected].path.filename().string();
+			SaveSettings();
+			return roms[selected].path;
+		}
+		q2_wait(q2_clock_ns() + 33000000ull);
+	}
+}
+
+void ShowMessage(const char *title, const char *line)
+{
+	FillRect(0, 0, kW, kH, kBackground);
+	TextCentred(kW / 2, 120, title, kText, 20);
+	if (line) TextCentred(kW / 2, 156, line, kDim);
+	q2_present();
+}
+
+bool gQuitGame;
+unsigned Q2_FragmentCount()
+{
+#ifdef DAEDALUS_ENABLE_DYNAREC
+	return gFragmentCache.GetCacheSize();
+#else
+	return 0;
+#endif
+}
+volatile bool gGameRunning;
+unsigned gFramesShown;
+
+// Watches for Q2 Pod's TERM even while a game shows no frames (loading, a hung ROM),
+// and with Q2N64_DEBUG set reports where the CPU is once a second.
+void *MonitorThread(void *)
+{
+	const bool debug = getenv("Q2N64_DEBUG") != nullptr;
+	uint64_t quit_at = 0;
+	for (;;)
+	{
+		usleep(250000);
+		if (q2_quitting)
+		{
+			if (!quit_at) quit_at = NowMs();
+			if (gGameRunning && !gQuitGame) { gQuitGame = true; CPU_Halt("TERM"); }
+			if (NowMs() - quit_at > 2500) { Save_Flush(); _exit(0); }
+		}
+		static unsigned ticks;
+		if (debug && (++ticks & 3) == 0)
+			fprintf(stderr, "[q2-n64] pc %08x frames %u running %d dynarec %d fragments %u\n", gCPUState.CurrentPC,
+			        gFramesShown, (int)gGameRunning, (int)gDynarecEnabled, Q2_FragmentCount());
+	}
+	return nullptr;
+}
+
+fs::path ExeDir()
+{
+	char buf[4096];
+	ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+	if (n <= 0) return fs::current_path();
+	buf[n] = 0;
+	return fs::path(buf).parent_path();
+}
+
+// Daedalus reads its ROM database (roms.ini) and writes saves under its base
+// directory, which on the Q2 is the data folder: copy the shipped files there.
+void InstallDataFiles()
+{
+	std::error_code ec;
+	for (const char *name : {"roms.ini"})
+	{
+		fs::path src = gAppDir / name, dst = gDataDir / name;
+		if (!fs::exists(src, ec)) continue;
+		if (fs::exists(dst, ec) && fs::file_size(dst, ec) == fs::file_size(src, ec) &&
+		    fs::last_write_time(dst, ec) >= fs::last_write_time(src, ec))
+			continue;
+		fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+	}
+}
+} // namespace
+
+// ---- Daedalus hooks ------------------------------------------------------------------
+void Q2_ShowFrame(const u32 *pixels, int w, int h)
+{
+	gCanvas = q2_canvas();
+	++gFramesShown;
+	gLastFrameW = w;
+	gLastFrameH = h;
+	ComposeGame(pixels, w, h);
+	DrawTouchOverlay(gLastHeld);
+	q2_present();
+}
+
+void Q2_EndOfFrame(bool)
+{
+	PumpEvents();
+	if (q2_quitting && !gQuitGame)
+	{
+		gQuitGame = true;
+		CPU_Halt("Q2 Pod closed the game");
+		return;
+	}
+	if (gMenuRequested)
+	{
+		gMenuRequested = false;
+		gCanvas = q2_canvas();
+		if (!RunGameMenu())
+		{
+			gQuitGame = true;
+			CPU_Halt("Quit from the menu");
+		}
+	}
+}
+
+void Q2_GetN64Pad(u16 *buttons, s8 *stick_x, s8 *stick_y)
+{
+	PumpEvents();
+	BuildN64Pad(buttons, stick_x, stick_y);
+	gLastHeld = *buttons;
+	if (*buttons || *stick_x || *stick_y) q2_touch_activity();
+}
+
+// Daedalus' debug and console output, unused on the Q2.
+void HandleEndOfFrame() {}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, nullptr, _IOLBF, 0);
+	gAppDir = ExeDir();
+	if (const char *d = getenv("Q2N64_DATA")) gDataDir = d;
+	else
+	{
+		// Installed as <card>/.n64/q2-n64: data lives in <card>/q2-n64.
+		fs::path card = gAppDir.filename().string().rfind(".", 0) == 0 ? gAppDir.parent_path() : gAppDir;
+		gDataDir = card / "q2-n64";
+	}
+	gRomDir = gDataDir / "ROMs";
+	gStateDir = gDataDir / "SaveStates";
+	std::error_code ec;
+	fs::create_directories(gRomDir, ec);
+	fs::create_directories(gStateDir, ec);
+	fs::create_directories(gDataDir / "SaveGames", ec);
+	fs::create_directories(gDataDir / "Languages", ec);   // Daedalus' Translate_Init lists it
+	InstallDataFiles();
+	if (chdir(gDataDir.c_str()) != 0) perror("chdir");
+
+	// Q2 Pod passes the ALSA device and volume (q2app audio=1).
+	const char *device = argc > 1 && argv[1][0] != '-' ? argv[1] : nullptr;
+	const char *volume = argc > 2 && argv[2][0] != '-' ? argv[2] : nullptr;
+	const char *direct_rom = nullptr;
+	for (int i = 1; i + 1 < argc; ++i)
+		if (!strcmp(argv[i], "--rom")) direct_rom = argv[i + 1];
+
+	if (!q2_platform_open("n64", device, volume)) return 1;
+	pthread_t monitor;
+	pthread_create(&monitor, nullptr, MonitorThread, nullptr);
+	gCanvas = q2_canvas();
+	LoadSettings();
+	ShowMessage("N64", "Starting...");
+
+	if (!System_Init())
+	{
+		ShowMessage("N64 could not start", "System_Init failed");
+		sleep(3);
+		q2_platform_close();
+		return 1;
+	}
+	q2_audio_open();
+
+	for (;;)
+	{
+		fs::path rom = direct_rom ? fs::path(direct_rom) : RunRomList();
+		if (rom.empty() || q2_quitting) break;
+		ShowMessage("Loading", rom.stem().string().c_str());
+		gQuitGame = false;
+		if (!System_Open(rom))
+		{
+			ShowMessage("This ROM could not be opened", rom.filename().string().c_str());
+			System_Close();
+			sleep(2);
+			if (direct_rom) break;
+			continue;
+		}
+		ApplySettings();
+		gAudioPluginEnabled = APM_ENABLED_SYNC;
+		if (getenv("Q2N64_NODYNAREC"))
+		{
+			gDynarecEnabled = false;
+			CPU_SelectCore();
+		}
+		CRomDB::Get()->Commit();
+		CPreferences::Get()->Commit();
+		gGameRunning = true;
+		CPU_Run();
+		gGameRunning = false;
+		System_Close();
+		q2_audio_reset();
+		if (direct_rom || q2_quitting) break;
+	}
+	System_Finalize();
+	q2_platform_close();
+	return 0;
+}

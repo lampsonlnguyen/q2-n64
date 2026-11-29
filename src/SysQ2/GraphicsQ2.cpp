@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Graphics context and plugin for the Q2: Daedalus renders into RendererQ2's
+// software frame, and each new VI origin shows that frame on the Q2's screen.
+// Based on SysGL/Graphics/GraphicsContextGL.cpp and SysGL/HLEGraphics/GraphicsPluginGL.cpp.
+#include "Base/Types.h"
+
+#include "SysQ2/GL.h"
+#include "SysQ2/RendererQ2.h"
+#include "SysQ2/Q2Frontend.h"
+
+#include "Core/Memory.h"
+#include "Debug/DBGConsole.h"
+#include "Graphics/ColourValue.h"
+#include "Graphics/GraphicsContext.h"
+#include "HLEGraphics/DLParser.h"
+#include "HLEGraphics/GraphicsPlugin.h"
+#include "HLEGraphics/TextureCache.h"
+#include "Interface/ConfigOptions.h"
+#include "Ultra/ultra_R4300.h"
+#include "Utility/FramerateLimiter.h"
+
+extern bool gFrameskipActive;
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+bool gFullScreenMode = true;
+EFrameskipValue gFrameskipValue = FV_DISABLED;
+u32 gVISyncRate = 1500;
+bool gTakeScreenshot = false;
+bool gTakeScreenshotSS = false;
+
+extern bool CreateRenderer();
+extern void DestroyRenderer();
+
+namespace
+{
+class GraphicsPluginQ2;
+GraphicsPluginQ2 *gPluginQ2;
+const int kScreenWidth = 320, kScreenHeight = 240;
+
+inline u32 ToXRGB(const c32 &c) { return (u32)c.GetR() << 16 | (u32)c.GetG() << 8 | c.GetB(); }
+
+class GraphicsContextQ2 : public CGraphicsContext
+{
+public:
+	bool Initialise() override
+	{
+		Q2_AllocateFrameBuffers(kScreenWidth, kScreenHeight);
+		return true;
+	}
+	bool IsInitialised() const override { return gQ2Color != nullptr; }
+	void ClearAllSurfaces() override { ClearToBlack(); }
+	void ClearToBlack() override
+	{
+		std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, 0u);
+		ClearZBuffer();
+	}
+	void ClearZBuffer() override { std::fill(gQ2Depth, gQ2Depth + gQ2Width * gQ2Height, (u16)0xffff); }
+	void ClearColBuffer(const c32 &colour) override
+	{
+		std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, ToXRGB(colour));
+	}
+	void ClearColBufferAndDepth(const c32 &colour) override
+	{
+		ClearColBuffer(colour);
+		ClearZBuffer();
+	}
+	void BeginFrame() override
+	{
+		glViewport(0, 0, gQ2Width, gQ2Height);
+		glScissor(0, 0, gQ2Width, gQ2Height);
+	}
+	void EndFrame() override {}
+	void UpdateFrame(bool) override { Q2_ShowFrame(gQ2Color, gQ2Width, gQ2Height); }
+	void GetScreenSize(u32 *width, u32 *height) const override
+	{
+		*width = (u32)gQ2Width;
+		*height = (u32)gQ2Height;
+	}
+	void ViewportType(u32 *width, u32 *height) const override { GetScreenSize(width, height); }
+	void SetDebugScreenTarget(ETargetSurface) override {}
+	void DumpNextScreen() override {}
+	void DumpScreenShot() override {}
+};
+
+class GraphicsPluginQ2 : public CGraphicsPlugin
+{
+public:
+	~GraphicsPluginQ2() override { if (gPluginQ2 == this) gPluginQ2 = nullptr; }
+	bool Initialise()
+	{
+		return CreateRenderer() && CTextureCache::Create() && DLParser_Initialise();
+	}
+	bool StartEmulation() override { return true; }
+	void ViStatusChanged() override {}
+	void ViWidthChanged() override {}
+	void ProcessDList() override
+	{
+		++mDisplayLists;
+		mVblsWithoutDisplayList = 0;
+		DLParser_Process();
+	}
+
+	// Every VI interrupt. A program that draws with the CPU (homebrew, test ROMs, some
+	// boot screens) sends no display lists and may never flip: show its buffer anyway.
+	void VerticalBlank()
+	{
+		if (++mVblsWithoutDisplayList >= 30)
+		{
+			if ((mVblsWithoutDisplayList & 3) == 0)
+			{
+				ShowCpuFramebuffer(Memory_VI_GetRegister(VI_ORIGIN_REG));
+				Q2_EndOfFrame(true);
+			}
+		}
+		else if ((mVblsWithoutDisplayList & 7) == 0)
+			Q2_EndOfFrame(false);
+	}
+	// As GraphicsPluginPSP: a new VI origin is a new frame. Frameskip leaves the next
+	// display lists undrawn (DLParser checks gFrameskipActive) while the game runs on.
+	void UpdateScreen() override
+	{
+		u32 current_origin = Memory_VI_GetRegister(VI_ORIGIN_REG);
+		if (current_origin == mLastOrigin) return;
+		mLastOrigin = current_origin;
+
+		const f32 fsync = FramerateLimiter_GetSync();
+		const f32 inv_fsync = fsync > 0.f ? 1.0f / fsync : 1.0f;
+		gVISyncRate = std::clamp((u32)(1500.0f * inv_fsync), 1500u, 4000u);
+
+		if (mDisplayLists == 0)
+			ShowCpuFramebuffer(current_origin);   // drawn by the CPU, not the RSP
+		else if (!gFrameskipActive)
+			CGraphicsContext::Get()->UpdateFrame(false);
+		mDisplayLists = 0;
+		Q2_EndOfFrame(!gFrameskipActive);
+
+		mOlderSkip = mOldSkip;
+		mOldSkip = gFrameskipActive;
+		++mFrame;
+		switch (gFrameskipValue)
+		{
+		case FV_DISABLED: gFrameskipActive = false; break;
+		case FV_AUTO1: gFrameskipActive = !mOldSkip && fsync < 0.965f; break;
+		case FV_AUTO2: gFrameskipActive = (!mOldSkip || !mOlderSkip) && fsync < 0.965f; break;
+		default: gFrameskipActive = (mFrame % (gFrameskipValue - 1)) != 0; break;
+		}
+	}
+	void RomClosed() override
+	{
+		DLParser_Finalise();
+		CTextureCache::Destroy();
+		DestroyRenderer();
+	}
+
+private:
+	// Frames the CPU wrote straight into RDRAM (homebrew, test ROMs, some menus): show
+	// the VI's frame buffer as it stands, scaled to the software frame.
+	void ShowCpuFramebuffer(u32 origin)
+	{
+		const u32 status = Memory_VI_GetRegister(VI_STATUS_REG);
+		const u32 type = status & 3;
+		const u32 width = Memory_VI_GetRegister(VI_WIDTH_REG) & 0xfff;
+		if ((type != 2 && type != 3) || width == 0 || width > 1024) return;
+		const u32 height = width <= 320 ? 240 : 480;
+		const u32 bpp = type == 3 ? 4 : 2;
+		const u32 base = origin & 0x00ffffff;
+		if (base + width * height * bpp > gRamSize) return;
+		const u8 *ram = g_pu8RamBase;
+		if (const char *dump = getenv("Q2N64_FBDUMP"))
+		{
+			// Test aid: the VI buffer at its own size, as PPM.
+			std::string tmp = std::string(dump) + ".tmp";
+			if (FILE *f = fopen(tmp.c_str(), "wb"))
+			{
+				fprintf(f, "P6\n%u %u\n255\n", width, height);
+				for (u32 i = 0; i < width * height; ++i)
+				{
+					const u32 a = base + i * bpp;
+					u8 rgb[3];
+					if (bpp == 2)
+					{
+						const u16 c = *(const u16 *)(ram + (a ^ 2));
+						rgb[0] = (u8)(((c >> 11) & 31) << 3); rgb[1] = (u8)(((c >> 6) & 31) << 3); rgb[2] = (u8)(((c >> 1) & 31) << 3);
+					}
+					else
+					{
+						const u32 c = *(const u32 *)(ram + a);
+						rgb[0] = (u8)(c >> 24); rgb[1] = (u8)(c >> 16); rgb[2] = (u8)(c >> 8);
+					}
+					fwrite(rgb, 1, 3, f);
+				}
+				fclose(f);
+				rename(tmp.c_str(), dump);
+			}
+		}
+		for (int y = 0; y < gQ2Height; ++y)
+		{
+			const u32 sy = (u32)y * height / (u32)gQ2Height;
+			u32 *dst = gQ2Color + y * gQ2Width;
+			for (int x = 0; x < gQ2Width; ++x)
+			{
+				const u32 sx = (u32)x * width / (u32)gQ2Width;
+				const u32 a = base + (sy * width + sx) * bpp;
+				if (bpp == 2)
+				{
+					const u16 c = *(const u16 *)(ram + (a ^ 2));
+					const u32 r = (c >> 11) & 31, g = (c >> 6) & 31, b = (c >> 1) & 31;
+					dst[x] = (r << 19 | (r >> 2) << 16) | (g << 11 | (g >> 2) << 8) | (b << 3 | b >> 2);
+				}
+				else
+				{
+					const u32 c = *(const u32 *)(ram + a);   // RGBA
+					dst[x] = c >> 8;
+				}
+			}
+		}
+		CGraphicsContext::Get()->UpdateFrame(false);
+	}
+
+	u32 mDisplayLists = 0, mVblsWithoutDisplayList = 0;
+	u32 mLastOrigin = 0, mFrame = 0;
+	bool mOldSkip = false, mOlderSkip = false;
+};
+} // namespace
+
+template <> bool CSingleton<CGraphicsContext>::Create()
+{
+	mpInstance = std::make_shared<GraphicsContextQ2>();
+	return mpInstance->Initialise();
+}
+
+CGraphicsPlugin::~CGraphicsPlugin() {}
+
+std::unique_ptr<CGraphicsPlugin> CreateGraphicsPlugin()
+{
+	auto plugin = std::make_unique<GraphicsPluginQ2>();
+	if (!plugin->Initialise()) plugin = nullptr;
+	gPluginQ2 = plugin.get();
+	return plugin;
+}
+
+void Q2_VerticalBlank()
+{
+	if (gPluginQ2 && gGraphicsPlugin.get() == gPluginQ2) gPluginQ2->VerticalBlank();
+}

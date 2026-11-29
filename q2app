@@ -1,0 +1,5 @@
+name=N64
+game=1
+audio=1
+row=games
+needs=devices

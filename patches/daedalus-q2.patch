@@ -1,0 +1,565 @@
+diff --git a/Source/Core/CPU.cpp b/Source/Core/CPU.cpp
+index 10114da..09ae504 100644
+--- a/Source/Core/CPU.cpp
++++ b/Source/Core/CPU.cpp
+@@ -89,6 +89,9 @@ enum ESaveStateOperation
+ static ESaveStateOperation		gSaveStateOperation(SSO_NONE);
+ 
+ const  u32			kInitialVIInterruptCycles = 62500;
++#ifdef DAEDALUS_Q2
++void Q2_VerticalBlank();	// SysQ2/GraphicsQ2.cpp
++#endif
+ static u32			gVerticalInterrupts = 0;
+ static u32			VI_INTR_CYCLES(kInitialVIInterruptCycles);
+ 
+@@ -664,6 +667,9 @@ void CPU_HANDLE_COUNT_INTERRUPT()
+ 			gVerticalInterrupts++;
+ 
+ 			FramerateLimiter_Limit();
++#ifdef DAEDALUS_Q2
++			Q2_VerticalBlank();	// input, quitting, CPU-drawn frames
++#endif
+ 
+ 			Memory_MI_SetRegisterBits(MI_INTR_REG, MI_INTR_VI);
+ 			R4300_Interrupt_UpdateCause3();
+diff --git a/Source/Core/R4300.cpp b/Source/Core/R4300.cpp
+index e69d4ff..f31d62c 100644
+--- a/Source/Core/R4300.cpp
++++ b/Source/Core/R4300.cpp
+@@ -41,6 +41,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include <pspfpu.h>
+ #include "SysPSP/Math/Math.h"	// VFPU Math
+ 
++#define SIM_DOUBLES
++#elif defined(DAEDALUS_Q2) && defined(DAEDALUS_ENABLE_DYNAREC)
++// The MIPS (PSP) dynarec keeps N64 doubles as simulated singles; the interpreter
++// must use the same register representation.
++#include <float.h>
+ #define SIM_DOUBLES
+ #else
+ #include <float.h>
+diff --git a/Source/DynaRec/mips/AssemblyWriterPSP.cpp b/Source/DynaRec/mips/AssemblyWriterPSP.cpp
+index 01c240a..9214c68 100644
+--- a/Source/DynaRec/mips/AssemblyWriterPSP.cpp
++++ b/Source/DynaRec/mips/AssemblyWriterPSP.cpp
+@@ -247,6 +247,22 @@ void	CAssemblyWriterPSP::LUI( EPspReg reg, u16 value )
+ 
+ CJumpLocation	CAssemblyWriterPSP::JAL( CCodeLabel target, bool insert_delay )
+ {
++#ifdef DAEDALUS_Q2
++	// The Q2 build is PIC (o32 abicalls): a C function finds its GOT from $t9, so
++	// every call made from generated code also loads the target into $t9.
++	// The JAL itself stays the patchable jump location.
++	{
++		const u32 address = reinterpret_cast<u32>(target.GetTargetU8P());
++		LUI( PspReg_T9, u16(address >> 16) );
++		PspOpCode ori {};
++		ori._u32 = 0;
++		ori.op = OP_ORI;
++		ori.rs = PspReg_T9;
++		ori.rt = PspReg_T9;
++		ori.immediate = u16(address & 0xffff);
++		AppendOp( ori );
++	}
++#endif
+ 	CJumpLocation	jump_location( mpCurrentBuffer->GetJumpLocation() );
+ 
+ 	PspOpCode	op_code {};
+diff --git a/Source/DynaRec/mips/CodeBufferManagerPSP.cpp b/Source/DynaRec/mips/CodeBufferManagerPSP.cpp
+index 84d68f6..d572d1b 100644
+--- a/Source/DynaRec/mips/CodeBufferManagerPSP.cpp
++++ b/Source/DynaRec/mips/CodeBufferManagerPSP.cpp
+@@ -25,7 +25,12 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include "Utility/MathUtil.h"
+ #include "CodeGeneratorPSP.h"
+ 
++#ifdef DAEDALUS_Q2
++#include "SysQ2/DynarecMemory.h"
++#define sceKernelIcacheInvalidateRange(p, n) ((void)0)
++#else
+ #include <psputilsforkernel.h>
++#endif
+ 
+ extern "C" { void _DaedalusICacheInvalidate( const void * address, u32 length ); }
+ 
+@@ -46,7 +51,12 @@ struct SCodeBuffer
+ 	{
+ 		mBufferPtr = 0;
+ 		mBufferSize = size;
++#ifdef DAEDALUS_Q2
++		// Executable, and in the same 256 MB segment as the program text so MIPS J/JAL reach both.
++		mpBuffer = Q2_DynarecBuffer( size );
++#else
+ 		mpBuffer = new u8[ size ];
++#endif
+ 	}
+ 
+ 	void	Finalise()
+@@ -54,7 +64,9 @@ struct SCodeBuffer
+ 		sceKernelIcacheInvalidateRange( mpBuffer, mBufferPtr );
+ 		if (mpBuffer != nullptr)
+ 		{
++#ifndef DAEDALUS_Q2
+ 			delete [] mpBuffer;
++#endif
+ 			mpBuffer = nullptr;
+ 		}
+ 		mBufferPtr = 0;
+diff --git a/Source/DynaRec/mips/CodeGeneratorPSP.cpp b/Source/DynaRec/mips/CodeGeneratorPSP.cpp
+index 08ebe67..9b7b56e 100644
+--- a/Source/DynaRec/mips/CodeGeneratorPSP.cpp
++++ b/Source/DynaRec/mips/CodeGeneratorPSP.cpp
+@@ -158,6 +158,12 @@ PspOpCode		gReplacementOps[2];
+ #define URO_HI_SIGN_EXTEND 0	// Sign extend from src
+ #define URO_HI_CLEAR	   1	// Clear hi bits
+ 
++#ifdef DAEDALUS_Q2
++// On the Q2 the stubs live in read-only text, so _ReturnFromDynaRecIfStuffToDo
++// tests gCPUState.StuffToDo itself instead of being patched in place.
++void Dynarec_ClearedCPUStuffToDo() {}
++void Dynarec_SetCPUStuffToDo() {}
++#else
+ void Dynarec_ClearedCPUStuffToDo()
+ {
+ 	// Replace first two ops of _ReturnFromDynaRecIfStuffToDo with 'jr ra, nop'
+@@ -210,6 +216,7 @@ void Dynarec_SetCPUStuffToDo()
+ 
+ 	_DaedalusICacheInvalidate( p_lower, size );
+ }
++#endif // DAEDALUS_Q2
+ 
+ extern "C"
+ {
+@@ -234,6 +241,15 @@ namespace
+ {
+ const EPspReg	gMemUpperBoundReg = PspReg_S6;
+ const EPspReg	gMemoryBaseReg = PspReg_S7;
++#ifdef DAEDALUS_Q2
++// Linux may clobber k0/k1 on any exception or interrupt, so the cached load/store
++// base pointers live in callee-saved s4/s5 instead (saved by _EnterDynaRec).
++const EPspReg	gLoadBaseReg = PspReg_S4;
++const EPspReg	gStoreBaseReg = PspReg_S5;
++#else
++const EPspReg	gLoadBaseReg = PspReg_K0;
++const EPspReg	gStoreBaseReg = PspReg_K1;
++#endif
+ 
+ const EPspReg	gRegistersToUseForCaching[] =
+ {
+@@ -253,18 +269,22 @@ const EPspReg	gRegistersToUseForCaching[] =
+ 	PspReg_T6,
+ 	PspReg_T7,
+ 	PspReg_T8,
+-	PspReg_T9,
++#ifndef DAEDALUS_Q2
++	PspReg_T9,		// Q2: holds the callee's address for PIC calls (see CAssemblyWriterPSP::JAL)
++#endif
+ 	PspReg_S0,
+ 	PspReg_S1,
+ 	PspReg_S2,
+ 	PspReg_S3,
++#ifndef DAEDALUS_Q2
+ 	PspReg_S4,
+ 	PspReg_S5,
++#endif
+ //	PspReg_S6,		// Memory upper bound
+ //	PspReg_S7,		// Used for g_pu8RamBase - 0x80000000
+ //	PspReg_S8,		// Used for base register (&gCPUState)
+-//	PspReg_K0,		//Used as load base register. Normally it is reserved for Kernel but seems to work if we borrow it...(could come back and bite us if we use kernel stuff?) //Corn
+-//	PspReg_K1,		//Used as store base register. Normally it is reserved for Kernel but seems to work if we borrow it...(could come back and bite us if we use kernel stuff?)
++//	gLoadBaseReg,		//Used as load base register. Normally it is reserved for Kernel but seems to work if we borrow it...(could come back and bite us if we use kernel stuff?) //Corn
++//	gStoreBaseReg,		//Used as store base register. Normally it is reserved for Kernel but seems to work if we borrow it...(could come back and bite us if we use kernel stuff?)
+ //	PspReg_GP,		//This needs saving to work?
+ };
+ }
+@@ -1984,13 +2004,13 @@ void	CCodeGeneratorPSP::GenerateLoad( u32 current_pc,
+ 			//Re use old base register if consegutive accesses from same base register //Corn
+ 			if( n64_base == mPreviousLoadBase )
+ 			{
+-				CAssemblyWriterPSP::LoadRegister( psp_dst, load_op, PspReg_K0, offset );
++				CAssemblyWriterPSP::LoadRegister( psp_dst, load_op, gLoadBaseReg, offset );
+ 				return;
+ 			}
+ 			else
+ 			{
+-				ADDU( PspReg_K0, reg_address, gMemoryBaseReg );
+-				CAssemblyWriterPSP::LoadRegister( psp_dst, load_op, PspReg_K0, offset );
++				ADDU( gLoadBaseReg, reg_address, gMemoryBaseReg );
++				CAssemblyWriterPSP::LoadRegister( psp_dst, load_op, gLoadBaseReg, offset );
+ 				mPreviousLoadBase = n64_base;
+ 				return;
+ 			}
+@@ -2276,13 +2296,13 @@ void	CCodeGeneratorPSP::GenerateStore( u32 current_pc,
+ 		//Re use old base register if consegutive accesses from same base register //Corn
+ 		if( n64_base == mPreviousStoreBase )
+ 		{
+-			CAssemblyWriterPSP::StoreRegister( psp_src, store_op, PspReg_K1, offset );
++			CAssemblyWriterPSP::StoreRegister( psp_src, store_op, gStoreBaseReg, offset );
+ 			return;
+ 		}
+ 		else
+ 		{
+-			ADDU( PspReg_K1, reg_address, gMemoryBaseReg );
+-			CAssemblyWriterPSP::StoreRegister( psp_src, store_op, PspReg_K1, offset );
++			ADDU( gStoreBaseReg, reg_address, gMemoryBaseReg );
++			CAssemblyWriterPSP::StoreRegister( psp_src, store_op, gStoreBaseReg, offset );
+ 			mPreviousStoreBase = n64_base;
+ 			return;
+ 		}
+diff --git a/Source/DynaRec/mips/DynaRecStubs.S b/Source/DynaRec/mips/DynaRecStubs.S
+index 912c8be..2ded4a9 100644
+--- a/Source/DynaRec/mips/DynaRecStubs.S
++++ b/Source/DynaRec/mips/DynaRecStubs.S
+@@ -18,6 +18,15 @@
+ 
+ 	.set noat
+ 
++#ifdef DAEDALUS_Q2
++# The C code is PIC (o32 abicalls): load a C callee's address into $t9 to call it.
++#define CALL_C(fn) lui $t9, %hi(fn); addiu $t9, $t9, %lo(fn); jalr $t9
++#define CALL_REG(r) move $t9, r; jalr $t9
++#else
++#define CALL_C(fn) jal fn
++#define CALL_REG(r) jalr r
++#endif
++
+ 	.extern HandleException_extern
+ 	.extern CPU_UpdateCounter
+ 	.extern IndirectExitMap_Lookup
+@@ -74,6 +83,7 @@ exit_dynarec_text:
+ #    Invalidate a1 bytes of icache from a0
+ #	a0 - the base address of the memory to invalidate in the icache
+ #	a1 - the number of bytes to invalidate
++#ifndef DAEDALUS_Q2
+ _DaedalusICacheInvalidate:
+ 
+ 	addiu		$v0, $0, 0xffc0			# v0 = ~63
+@@ -97,6 +107,8 @@ invalidate_next:
+ 	jr			$ra
+ 	nop
+ 
++#endif
++
+ #######################################################################################
+ #
+ #	a0 - fragment function to enter
+@@ -105,18 +117,27 @@ invalidate_next:
+ #	a3 - Memory upper bound (e.g. 0x80400000)
+ #
+ #
++#ifdef DAEDALUS_Q2
++# o32: the 16 bytes at 0($sp) are the argument home area a C callee may write,
++# so the saved registers sit above it (FRAME_BASE).
++#define FRAME_SIZE 56
++#define FRAME_BASE 16
++#else
++#define FRAME_SIZE 40
++#define FRAME_BASE 0
++#endif
+ _EnterDynaRec:
+-	addiu	$sp, $sp, -40	# Push return address on the stack
+-	sw		$ra, 0($sp)
+-	sw		$fp, 4($sp)		# Store s8 - we use this as our base pointer
+-	sw		$s0, 8($sp)
+-	sw		$s1, 12($sp)
+-	sw		$s2, 16($sp)
+-	sw		$s3, 20($sp)
+-	sw		$s4, 24($sp)
+-	sw		$s5, 28($sp)
+-	sw		$s6, 32($sp)
+-	sw		$s7, 36($sp)
++	addiu	$sp, $sp, -FRAME_SIZE	# Push return address on the stack
++	sw		$ra, FRAME_BASE+0($sp)
++	sw		$fp, FRAME_BASE+4($sp)		# Store s8 - we use this as our base pointer
++	sw		$s0, FRAME_BASE+8($sp)
++	sw		$s1, FRAME_BASE+12($sp)
++	sw		$s2, FRAME_BASE+16($sp)
++	sw		$s3, FRAME_BASE+20($sp)
++	sw		$s4, FRAME_BASE+24($sp)
++	sw		$s5, FRAME_BASE+28($sp)
++	sw		$s6, FRAME_BASE+32($sp)
++	sw		$s7, FRAME_BASE+36($sp)
+ 
+ 	or		$s7, $a2, $0	# Read address table
+ 	or		$s6, $a3, $0	# Upper bound
+@@ -131,6 +152,16 @@ _EnterDynaRec:
+ #	of this function to return immediately in the case the gCPUState.StuffToDo is not set.
+ #
+ _ReturnFromDynaRecIfStuffToDo:
++#ifdef DAEDALUS_Q2
++	# Text is read-only on Linux, so test the flag here instead of being patched.
++	# Only $at is clobbered: callers keep results in $v0 across this call.
++	lw		$at, _StuffToDo($fp)		# StuffToDo
++	bne		$at, $0, 1f
++	nop
++	jr		$ra
++	nop
++1:
++#endif
+ 
+ # Sanity checking logic
+ #	lw		$v0, _StuffToDo($fp)		# StuffToDo
+@@ -140,7 +171,7 @@ _ReturnFromDynaRecIfStuffToDo:
+ #	nop
+ #exception_exit:
+ 
+-	jal		HandleException_extern
++	CALL_C(HandleException_extern)
+ 	nop
+ 
+ # Fall through to this
+@@ -150,18 +181,18 @@ _ReturnFromDynaRecIfStuffToDo:
+ #######################################################################################
+ #
+ _ReturnFromDynaRec:
+-	lw		$ra, 0($sp)		# Restore our return address
+-	lw		$fp, 4($sp)		# And s8
+-	lw		$s0, 8($sp)
+-	lw		$s1, 12($sp)
+-	lw		$s2, 16($sp)
+-	lw		$s3, 20($sp)
+-	lw		$s4, 24($sp)
+-	lw		$s5, 28($sp)
+-	lw		$s6, 32($sp)
+-	lw		$s7, 36($sp)
++	lw		$ra, FRAME_BASE+0($sp)		# Restore our return address
++	lw		$fp, FRAME_BASE+4($sp)		# And s8
++	lw		$s0, FRAME_BASE+8($sp)
++	lw		$s1, FRAME_BASE+12($sp)
++	lw		$s2, FRAME_BASE+16($sp)
++	lw		$s3, FRAME_BASE+20($sp)
++	lw		$s4, FRAME_BASE+24($sp)
++	lw		$s5, FRAME_BASE+28($sp)
++	lw		$s6, FRAME_BASE+32($sp)
++	lw		$s7, FRAME_BASE+36($sp)
+ 	jr		$ra
+-	addiu	$sp, $sp, +40
++	addiu	$sp, $sp, +FRAME_SIZE
+ 
+ #######################################################################################
+ #	Check if we need to exit the dynarec system and jump out as necessary.
+@@ -221,7 +252,7 @@ _DirectExitCheckDelay:
+ #
+ _DirectExitCheckCheckCount:
+ 	or		$s0, $ra, $0		# Keep track of return addresss
+-	jal		CPU_HANDLE_COUNT_INTERRUPT
++	CALL_C(CPU_HANDLE_COUNT_INTERRUPT)
+ 	nop
+ 
+ 	lw		$v0, _StuffToDo($fp)		# StuffToDo
+@@ -242,7 +273,7 @@ _IndirectExitCheck:
+ 
+ 	# Can avoid these until _ReturnFromDynaRec?
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+-	jal		CPU_UpdateCounter	# a0 holds instructions executed
++	CALL_C(CPU_UpdateCounter)	# a0 holds instructions executed
+ 	sw		$0,  _Delay($fp)		# Delay (NO_DELAY)
+ 
+ 	lw		$v0, _StuffToDo($fp)		# StuffToDo
+@@ -250,7 +281,7 @@ _IndirectExitCheck:
+ 	nop
+ 
+ 	or		$a0, $s0, $0		# p_map
+-	jal		IndirectExitMap_Lookup
++	CALL_C(IndirectExitMap_Lookup)
+ 	or		$a1, $s1, $0		# exit_pc
+ 
+ 	# $v0 holds pointer to indirect target. If it's 0, it means it's not compiled yet
+@@ -281,7 +312,7 @@ _IndirectExitCheck:
+ 	addu	$v1, $v1, $v0
+ 	lw		$v0, 4($v1)	#offset 4 to get the second pointer
+ 
+-	jalr	$v0
++	CALL_REG($v0)
+ 	sw		$a1, _CurrentPC($fp) 	# CurrentPC
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -308,7 +339,7 @@ _IndirectExitCheck:
+ 	lw		$v0, 4($v1)	#offset 4 to get the second pointer
+ 
+ 	li		$v1, 1				# EXEC_DELAY
+-	jalr	$v0
++	CALL_REG($v0)
+ 	sw		$v1, _Delay($fp)		# Delay
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -349,7 +380,7 @@ _IndirectExitCheck:
+ _WriteBitsDirect_u32:
+ 	sw		$ra, _Temp1($fp) 	# Temp storage
+ 
+-	jal		Write32BitsForDynaRec
++	CALL_C(Write32BitsForDynaRec)
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -365,7 +396,7 @@ _WriteBitsDirectBD_u32:
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+ 	li		$v1, 1				# EXEC_DELAY
+ 
+-	jal		Write32BitsForDynaRec
++	CALL_C(Write32BitsForDynaRec)
+ 	sw		$v1, _Delay($fp)		# Delay
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -378,7 +409,7 @@ _WriteBitsDirectBD_u32:
+ _WriteBitsDirect_u16:
+ 	sw		$ra, _Temp1($fp) 	# Temp storage
+ 
+-	jal		Write16BitsForDynaRec
++	CALL_C(Write16BitsForDynaRec)
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -395,7 +426,7 @@ _WriteBitsDirectBD_u16:
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+ 	li		$v1, 1				# EXEC_DELAY
+ 
+-	jal		Write16BitsForDynaRec
++	CALL_C(Write16BitsForDynaRec)
+ 	sw		$v1, _Delay($fp)		# Delay
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -408,7 +439,7 @@ _WriteBitsDirectBD_u16:
+ _WriteBitsDirect_u8:
+ 	sw		$ra, _Temp1($fp) 	# Temp storage
+ 
+-	jal		Write8BitsForDynaRec
++	CALL_C(Write8BitsForDynaRec)
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -423,7 +454,7 @@ _WriteBitsDirectBD_u8:
+ 	sw		$a2, _CurrentPC($fp) 	# CurrentPC
+ 	li		$v1, 1				# EXEC_DELAY
+ 
+-	jal		Write8BitsForDynaRec
++	CALL_C(Write8BitsForDynaRec)
+ 	sw		$v1, _Delay($fp)		# Delay
+ 
+ 	jal		_ReturnFromDynaRecIfStuffToDo
+@@ -505,7 +536,7 @@ dtof_denormal:
+ 	sll		$a2, $a1, 12			/* a2 = a1 << 12 */
+ 	srl		$v0, $a2, 10			/* v0 = a2 >> 10 */
+ 	srl		$a2, $a0, 30			/* a2 = a0 >> 30 */
+-	or		$v0, $v0, a2			/* v0 = v0 | a2 */
++	or		$v0, $v0, $a2			/* v0 = v0 | a2 */
+ 	li		$a2, 0x00400000			/* a2 = 0x00400000 */
+ 	or		$v0, $v0, $a2			/* v0 = v0 | a2 */
+ 	subu	$a2, $zero, $a3			/* a2 = zero - a3 */
+@@ -581,7 +612,7 @@ dtof_inf:
+ 	sw		$t6, 56($sp)
+ 	sw		$t7, 60($sp)
+ 	sw		$t8, 64($sp)
+-	jal		output_extern
++	CALL_C(output_extern)
+ 	sw		$t9, 68($sp)
+ 	lw		$ra, 0($sp)
+ 	lw		$at, 4($sp)
+diff --git a/Source/HLEGraphics/CachedTexture.cpp b/Source/HLEGraphics/CachedTexture.cpp
+index c40ca5a..5b08949 100644
+--- a/Source/HLEGraphics/CachedTexture.cpp
++++ b/Source/HLEGraphics/CachedTexture.cpp
+@@ -54,7 +54,7 @@ static NativePf8888			gPaletteBuffer[ 256 ];
+ // On other platforms (e.g. OSX) updating textures is relatively inexpensive, so
+ // we just skip the hashing process entirely, and update textures every frame
+ // regardless of whether they've actually changed.
+-#if defined (DAEDALUS_PSP) || defined(DAEDALUS_CTR)
++#if defined (DAEDALUS_PSP) || defined(DAEDALUS_CTR) || defined(DAEDALUS_Q2)
+ static const bool kUpdateTexturesEveryFrame = false;
+ #else
+ static const bool kUpdateTexturesEveryFrame = true;
+diff --git a/Source/Interface/Preferences.cpp b/Source/Interface/Preferences.cpp
+index 642775f..e4e1ee4 100644
+--- a/Source/Interface/Preferences.cpp
++++ b/Source/Interface/Preferences.cpp
+@@ -66,6 +66,10 @@ void OutputLanguage(std::ofstream& fh, const std::string& name, int index) {
+ #ifdef DAEDALUS_PSP
+ static const EAudioPluginMode      kDefaultAudioPluginMode      = APM_DISABLED;
+ static const ETextureHashFrequency kDefaultTextureHashFrequency = THF_DISABLED;
++#elif defined(DAEDALUS_Q2)
++// Software rendering: re-hash textures every 4 frames rather than every frame.
++static const EAudioPluginMode      kDefaultAudioPluginMode      = APM_ENABLED_SYNC;
++static const ETextureHashFrequency kDefaultTextureHashFrequency = THF_EVERY_4;
+ #else
+ static const EAudioPluginMode      kDefaultAudioPluginMode = APM_ENABLED_SYNC;
+ static const ETextureHashFrequency kDefaultTextureHashFrequency = THF_EVERY_FRAME;
+diff --git a/Source/RomFile/ROMBuffer.cpp b/Source/RomFile/ROMBuffer.cpp
+index 5b31422..016b9a2 100644
+--- a/Source/RomFile/ROMBuffer.cpp
++++ b/Source/RomFile/ROMBuffer.cpp
+@@ -71,6 +71,9 @@ namespace
+ 			return rom_size <= 32 * 1024 * 1024;
+ 		else
+ 			return rom_size <= 2 * 1024 * 1024;
++#elif defined(DAEDALUS_Q2)
++		// ~128 MB of RAM in all: larger ROMs stream through the 8 MB ROM cache.
++		return rom_size <= 32 * 1024 * 1024;
+ #elif defined(DAEDALUS_CTR)
+ 		if(isN3DS)
+ 			return rom_size < 32 * 1024 * 1024;
+diff --git a/Source/RomFile/RomFileCache.cpp b/Source/RomFile/RomFileCache.cpp
+index 25c4ba0..00f4c95 100644
+--- a/Source/RomFile/RomFileCache.cpp
++++ b/Source/RomFile/RomFileCache.cpp
+@@ -79,6 +79,9 @@ ROMFileCache::ROMFileCache()
+ 		//2MB cache(PHAT)
+ 		CACHE_SIZE = 256;
+ 	}
++#elif defined(DAEDALUS_Q2)
++	CHUNK_SIZE = 8 * 1024;
++	CACHE_SIZE = 1024;	// 8 MB
+ #else
+ 	CHUNK_SIZE = 2 * 1024;
+ 	CACHE_SIZE = 1024;
+diff --git a/Source/SysGL/GL.h b/Source/SysGL/GL.h
+index 0c6ee9d..762e2e6 100644
+--- a/Source/SysGL/GL.h
++++ b/Source/SysGL/GL.h
+@@ -1,6 +1,10 @@
+ #ifndef SYSGL_GL_H_
+ #define SYSGL_GL_H_
+ 
++#ifdef DAEDALUS_Q2
++#include "SysQ2/GL.h"
++#else
++
+ #include <GL/glew.h>
+ #include <SDL2/SDL_opengl.h>
+ #include <SDL2/SDL.h>
+@@ -34,4 +38,5 @@ struct ScePspFMatrix4
+ void sceGuSetMatrix(EGuMatrixType type, const ScePspFMatrix4 * mtx);
+ 
+ 
++#endif // DAEDALUS_Q2
+ #endif // SYSGL_GL_H_
+diff --git a/Source/Utility/Paths.cpp b/Source/Utility/Paths.cpp
+index 06a00de..0f2992f 100644
+--- a/Source/Utility/Paths.cpp
++++ b/Source/Utility/Paths.cpp
+@@ -31,6 +31,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ const std::filesystem::path baseDir = "sdmc:/3ds/DaedalusX64";
+ #elif defined(DAEDALUS_VITA)
+ const std::filesystem::path baseDir = "ux0:/data";
++#elif defined(DAEDALUS_Q2)
++// The Q2 player changes into its data folder before System_Init, after static init.
++#define baseDir std::filesystem::current_path()
+ #else
+ const std::filesystem::path baseDir = std::filesystem::current_path();
+ #endif
+@@ -42,9 +45,14 @@ std::filesystem::path setBasePath(const std::filesystem::path& path)
+     auto combinedPath = baseDir / path;
+     if (! path.has_extension())
+     {
++#ifndef DAEDALUS_Q2
+         std::cout << "Directory :" << combinedPath << "Created";
+-        std::filesystem::create_directories(combinedPath);
++#endif
++        std::error_code ec;
++        std::filesystem::create_directories(combinedPath, ec);
+     }
++#ifndef DAEDALUS_Q2
+     std::cout << "Path set for:" << path << "to:" << combinedPath << std::endl;
++#endif
+     return combinedPath;
+ }
+\ No newline at end of file
