@@ -1,0 +1,113 @@
+# N64
+
+A Nintendo 64 player for the Shanling Q2 running [Q2 Pod](https://github.com/DiamondBond/q2-pod). It appears as **N64** in **Library → Games**.
+
+The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the N64 emulator written for the PSP. The PSP's CPU is MIPS, like the Q2's Ingenic X2000, so its dynamic recompiler, which turns N64 MIPS code into native MIPS code, runs on the Q2 with a small patch (`patches/daedalus-q2.patch`). Graphics and audio are high-level emulated, as on the PSP. The Q2 has no 3D GPU, so a software rasteriser draws each frame.
+
+The archive includes no ROMs.
+
+> **Status: early.** The CPU core and dynarec pass the same CPU test ROMs on MIPS under QEMU as Daedalus' interpreter does. The renderer has its own tests. Games have not been run on a physical Q2 yet, so speed and compatibility there are unknown. Expect slow games and graphics glitches; frame skip helps.
+
+## Install
+
+1. Download `n64.zip` from Releases and unzip it at the card's root. It holds one hidden folder, `.n64`.
+2. Copy your ROMs (`.z64`, `.n64` or `.v64`) into `q2-n64/ROMs` on the card. The folder is created the first time N64 runs, or you can make it yourself.
+3. Open **Library → Games → N64**.
+
+N64 needs Q2 Pod's **Devices** app for controllers. The App Store installs it with N64 (`needs=devices`).
+
+## Controls
+
+### With a controller
+
+Pair an Xbox controller (or another Bluetooth Classic gamepad) in **System settings → Bluetooth**. Devices then sends it to N64, and the picture moves to the middle of the screen.
+
+| Controller | N64 |
+| --- | --- |
+| Left stick | Stick |
+| D-pad | D-pad |
+| A | A |
+| B, X | B |
+| Y, LT | Z |
+| LB / RB, RT | L / R |
+| Right stick | C buttons |
+| Menu | Start |
+| View | N64's menu (save states, settings) |
+| Xbox button, held | Leave the game (as Return) |
+
+### Without a controller
+
+The picture sits at the top of the screen with touch controls below it. The Q2 reports one touch at a time, so the stick and the touch buttons can't be used together; the Q2's own buttons can.
+
+| Q2 | N64 |
+| --- | --- |
+| Touch and drag on the picture | Stick (centred where you touch) |
+| Centre | A |
+| Play/Pause | B |
+| Previous | Z |
+| Next | R |
+| Return | Start |
+| Wheel | C-left / C-right (or the stick, see **Wheel** in the menu) |
+| Touch L, R, Z, START, C buttons | Those buttons |
+| Touch MENU | N64's menu |
+| Return, held | Leave (Q2 Pod closes the game) |
+
+## Menu
+
+- **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
+- **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
+- **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
+- **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear).
+- **Wheel**: C-left/C-right, or steering the stick.
+- **Quit game**: back to the game list.
+
+In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGames`.
+
+## Limits
+
+- Speed is unknown on the Q2 itself. The rasteriser and the 32-bit dynarec do a lot of work for a 1.2 GHz core.
+- High-level emulation: games or scenes that need low-level RSP/RDP emulation (custom microcode, frame-buffer effects) draw wrongly or not at all.
+- N64 doubles are kept as single-precision floats, as on the PSP; 64-bit multiplies keep 64 bits, not 128. The few games that depend on these may misbehave.
+- ROMs up to 32 MB load into memory; larger ones stream through an 8 MB cache and run slower.
+- Programs that draw straight into the frame buffer with the CPU (some homebrew and test ROMs) are shown from RDRAM.
+
+## Building
+
+The Q2 build needs clang 18, ld.lld, and the Q2 sysroot and libc++ that `tools/make-q2-toolchain.sh` (from q2-pico8) builds from GitHub sources and Q2 Pod's `update.tar`: `bash tools/make-q2-toolchain.sh ~/.cache/q2`.
+
+```sh
+make deps                       # DaedalusX64 (pinned), patched; glm; zlib headers
+make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
+```
+
+| Command | Does |
+| --- | --- |
+| `bash tools/build.sh` | Builds `dist/.n64/q2-n64` (MIPS) |
+| `bash tools/package.sh` | Packs `dist/n64.zip` |
+| `HOST=1 bash tools/build.sh` | Builds the x86-64 player and `build/host/raster-test` |
+| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending |
+| `make check N64_TESTS=... Q2_ROOTFS=...` | Runs [PeterLemon's CPU test ROMs](https://github.com/PeterLemon/N64) on the MIPS build under `qemu-mipsel -cpu P5600` |
+
+Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, and `--rom file` to skip the list.
+
+### How the dynarec runs on the Q2
+
+`patches/daedalus-q2.patch` changes Daedalus' PSP dynarec for MIPS32r2 Linux:
+
+- The code buffers live in an RWX segment of the program, below 0x10000000, so the generated `j`/`jal` reach the program's text.
+- The instruction cache is flushed with `cacheflush()` instead of the PSP's privileged `cache` op.
+- Linux may clobber `k0`/`k1` at any exception, so the cached load/store base pointers use `s4`/`s5`.
+- The program is o32 PIC: every call from generated code and the stubs loads the callee's address into `t9`, and `t9` is no longer a cached register.
+- Text is read-only, so `_ReturnFromDynaRecIfStuffToDo` tests the flag instead of being patched in place.
+- The stubs reserve the o32 argument area below their saved registers.
+
+## Credits
+
+- [DaedalusX64](https://github.com/DaedalusX64/daedalus) by StrmnNrmn and the DaedalusX64 team (GPL-2.0-or-later).
+- Display, ALSA and input code after [Pocket Boy](https://github.com/SlayTheEarth/q2-boy) (`src/platform.c`), whose font masks (Liberation Sans, SIL OFL) are reused.
+- The controller feed is [Q2 Devices](https://github.com/DiamondBond/q2-devices)' `/tmp/q2-devices.pad` protocol.
+- `src/SysQ2/crt-q2.c` is Diamond Bond's Q2 start-up code (GPL-2.0-or-later), via q2-pico8.
+
+## Licence
+
+GPL-2.0-or-later (see `COPYING`).

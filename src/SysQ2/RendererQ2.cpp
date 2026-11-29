@@ -258,9 +258,14 @@ inline void ShadePixel(const State &st, int (&src)[S_COUNT][4], int x, u32 *cdst
 		for (int c = 0; c < cycles; ++c)
 		{
 			const u8 *rs = st.rgb[c], *as = st.alpha[c];
+			// c is taken as 0..256 (255 -> 1.0), so x * 255 stays x.
 			for (int ch = 0; ch < 3; ++ch)
-				out[ch] = clamp255((((src[rs[0]][ch] - src[rs[1]][ch]) * src[rs[2]][ch]) >> 8) + src[rs[3]][ch]);
-			out[3] = clamp255((((src[as[0]][3] - src[as[1]][3]) * src[as[2]][3]) >> 8) + src[as[3]][3]);
+			{
+				const int c = src[rs[2]][ch];
+				out[ch] = clamp255((((src[rs[0]][ch] - src[rs[1]][ch]) * (c + (c >> 7))) >> 8) + src[rs[3]][ch]);
+			}
+			const int ca = src[as[2]][3];
+			out[3] = clamp255((((src[as[0]][3] - src[as[1]][3]) * (ca + (ca >> 7))) >> 8) + src[as[3]][3]);
 			if (c + 1 < cycles)
 			{
 				src[S_COMBINED][0] = out[0]; src[S_COMBINED][1] = out[1]; src[S_COMBINED][2] = out[2];

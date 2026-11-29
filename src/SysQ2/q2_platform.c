@@ -4,6 +4,9 @@
  * (github.com/SlayTheEarth/q2-boy); the controller feed is Q2 Devices'
  * /tmp/q2-devices.pad protocol (github.com/DiamondBond/q2-devices, README).
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "q2_platform.h"
 #include "q2_alsa.h"
 #include <errno.h>
@@ -53,6 +56,17 @@ static void request_quit(int sig) {
 }
 
 /* ---- audio ------------------------------------------------------------ */
+#ifdef Q2_HOST
+/* Host test builds run headless, without ALSA. */
+int snd_pcm_open(snd_pcm_t **p, const char *n, int s, int m) { (void)p; (void)n; (void)s; (void)m; return -1; }
+int snd_pcm_set_params(snd_pcm_t *p, int f, int a, unsigned c, unsigned r, int s, unsigned l) {
+    (void)p; (void)f; (void)a; (void)c; (void)r; (void)s; (void)l; return -1; }
+snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *p, const void *b, snd_pcm_uframes_t n) { (void)p; (void)b; return (snd_pcm_sframes_t)n; }
+int snd_pcm_recover(snd_pcm_t *p, int e, int s) { (void)p; (void)s; return e; }
+int snd_pcm_drop(snd_pcm_t *p) { (void)p; return 0; }
+int snd_pcm_prepare(snd_pcm_t *p) { (void)p; return 0; }
+int snd_pcm_close(snd_pcm_t *p) { (void)p; return 0; }
+#endif
 static snd_pcm_t *pcm;
 static char audio_device[64] = "plughw:0,0";
 static int soft_volume = 100, jack;

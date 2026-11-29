@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * On a crash, print where (pc, ra and the stack's likely return addresses) to stderr,
  * which Q2 Pod's card-app launcher logs, so a report from a Q2 can be symbolised. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -4,7 +4,8 @@ player under qemu-mipsel and reads the PASS/FAIL column of each result screen.
 
     python3 -I tests/cpu_tests.py PLAYER ROOTFS N64_CHECKOUT [seconds]
 
-PLAYER is dist/.n64/q2-n64, ROOTFS the Q2 firmware root (for its libraries).
+PLAYER is dist/.n64/q2-n64, ROOTFS the Q2 firmware root (for its libraries), or
+"-" to run a host build (build/host/q2-n64-host) directly.
 A test fails if its result column (right of x=512 on the 640x480 screen) shows
 any red FAIL marks, or shows no green PASS marks at all."""
 import glob, os, subprocess, sys, tempfile
@@ -27,11 +28,12 @@ for rom in roms:
         dump = os.path.join(tmp, "fb.ppm")
         env = dict(os.environ, Q2N64_HEADLESS="1", Q2N64_DATA=tmp, Q2N64_FBDUMP=dump)
         try:
-            subprocess.run(["qemu-mipsel", "-cpu", "P5600", "-L", rootfs, player, "--rom", rom],
+            cmd = [player, "--rom", rom] if rootfs == "-" else ["qemu-mipsel", "-cpu", "P5600", "-L", rootfs, player, "--rom", rom]
+            subprocess.run(cmd,
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=seconds)
         except subprocess.TimeoutExpired:
             pass
-        subprocess.run(["pkill", "-9", "-f", "qemu-mipsel.*" + os.path.basename(rom)], stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-9", "-f", "q2-n64.*" + os.path.basename(rom)], stderr=subprocess.DEVNULL)
         name = os.path.relpath(rom, checkout)
         if not os.path.exists(dump):
             print(f"NOFRAME {name}"); failures += 1; continue

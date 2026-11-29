@@ -204,6 +204,10 @@ struct Input
 	float wheel_stick = 0.f;
 } gIn;
 
+volatile bool gGameRunning;
+bool gMenuRequested;
+bool HitsTouchMenu(int x, int y);
+
 bool PadPresent() { return gIn.pad_seen_ms && NowMs() - gIn.pad_seen_ms < 30000; }
 
 int KeyId(int code)
@@ -243,6 +247,8 @@ void PumpEvents()
 		case 't':
 			if (e.action == 'd')
 			{
+				// The touch MENU button opens the menu on the press itself, however short.
+				if (gGameRunning && HitsTouchMenu(e.x, e.y)) gMenuRequested = true;
 				gIn.touching = true;
 				gIn.touch_began = true;
 				gIn.tx = gIn.tx0 = e.x;
@@ -353,13 +359,17 @@ int HitTouchButton(int x, int y)
 
 bool UseTouchLayout() { return !PadPresent(); }
 
+bool HitsTouchMenu(int x, int y)
+{
+	const int hit = UseTouchLayout() ? HitTouchButton(x, y) : -1;
+	return hit >= 0 && kTouchButtons[hit].n64 == TB_MENU;
+}
+
 void GamePicturePos(int *gx, int *gy)
 {
 	*gx = (kW - kGameW) / 2;
 	*gy = UseTouchLayout() ? 0 : (kH - kGameH) / 2;
 }
-
-bool gMenuRequested;
 
 // ---- N64 pad ---------------------------------------------------------------------
 s8 StickAxis(int v, int dead = 7000)
@@ -418,8 +428,7 @@ void BuildN64Pad(u16 *buttons, s8 *sx, s8 *sy)
 		int hit = HitTouchButton(gIn.tx0, gIn.ty0);
 		if (hit >= 0)
 		{
-			if (kTouchButtons[hit].n64 == TB_MENU) { if (gIn.touch_began) gMenuRequested = true; }
-			else b |= kTouchButtons[hit].n64;
+			if (kTouchButtons[hit].n64 != TB_MENU) b |= kTouchButtons[hit].n64;
 		}
 		else if (InGameArea(gIn.tx0, gIn.ty0, gx, gy) || gIn.ty0 >= kGameH)
 		{
@@ -495,8 +504,9 @@ void DrawTouchOverlay(u16 held)
 	}
 	else
 	{
-		Text(66, 290, "Drag on", kDim, 16, 116);
-		Text(66, 304, "the game", kDim, 16, 116);
+		// A stick at rest, as a hint that the picture is the stick.
+		FillCircle(87, 268, 20, 0xffffff, 26);
+		FillCircle(87, 268, 8, 0xffffff, 70);
 	}
 }
 
@@ -719,7 +729,6 @@ unsigned Q2_FragmentCount()
 	return 0;
 #endif
 }
-volatile bool gGameRunning;
 unsigned gFramesShown;
 
 // Watches for Q2 Pod's TERM even while a game shows no frames (loading, a hung ROM),

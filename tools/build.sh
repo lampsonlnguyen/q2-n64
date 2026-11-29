@@ -98,6 +98,12 @@ mapfile -t objs < "$tmp"; rm -f "$tmp"
 
 if [ -n "${HOST:-}" ]; then
     clang++ -g ${HOST_SAN:-} -o "$binary" "${objs[@]}" "${libs[@]}"
+    # The rasteriser test: every object but the front end, plus tests/raster_test.cpp.
+    test_objs=()
+    for o in "${objs[@]}"; do case "$o" in *Q2Frontend*) ;; *) test_objs+=("$o") ;; esac; done
+    "${cxx[@]}" "${defs[@]}" "${inc[@]}" -w -c tests/raster_test.cpp -o "$out/obj/raster_test.o"
+    clang++ -g ${HOST_SAN:-} -o "$out/raster-test" "${test_objs[@]}" "$out/obj/raster_test.o" "${libs[@]}"
+    echo "Built $out/raster-test"
 else
     ld.lld -m elf32ltsmip -e __start --dynamic-linker /lib/ld-linux-mipsn8.so.1 --image-base=0x400000 \
         -z noexecstack --hash-style=sysv --eh-frame-hdr --gc-sections --build-id=none ${Q2_STRIP:--s} -L"$sysroot/lib" \

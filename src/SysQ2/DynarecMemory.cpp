@@ -2,7 +2,9 @@
 #include "SysQ2/DynarecMemory.h"
 #include <cstdio>
 #include <cstdlib>
+#ifndef Q2_HOST
 #include <sys/cachectl.h>
+#endif
 
 #ifndef Q2_HOST
 // 2 x 3 MiB, zero-fill: the kernel only backs the pages the recompiler writes.
