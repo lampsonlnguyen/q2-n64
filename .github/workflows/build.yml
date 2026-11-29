@@ -15,7 +15,7 @@ jobs:
     name: Host tests (x86-64)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev
       - name: Sources
@@ -33,7 +33,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Tools
         run: |
           sudo apt-get update
@@ -69,7 +69,7 @@ jobs:
           git -C "$RUNNER_TEMP/N64" sparse-checkout set CPUTest/CPU
           TESTS="CPUTest/CPU/ADD*/*.N64,CPUTest/CPU/AND/*.N64,CPUTest/CPU/OR/*.N64,CPUTest/CPU/XOR/*.N64,CPUTest/CPU/NOR/*.N64,CPUTest/CPU/SUB*/*.N64,CPUTest/CPU/MULT*/*.N64,CPUTest/CPU/DADD*/*.N64,CPUTest/CPU/DSUB*/*.N64" \
             python3 -I tests/cpu_tests.py dist/.n64/q2-n64 ~/.cache/q2/src/root "$RUNNER_TEMP/N64" 20
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: n64-zip
           path: dist/n64.zip
