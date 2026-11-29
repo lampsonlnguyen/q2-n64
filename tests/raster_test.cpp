@@ -178,14 +178,19 @@ int main(int argc, char **argv)
 		DaedalusVtx bt[3] = {V(-1.2f, 1.2f, -0.5f, 0xff80c0ff, 0, 0), V(1.2f, 1.2f, 0.5f, 0xffffffff, 64, 0),
 		                     V(-1.2f, -1.2f, 0.5f, 0xff4080ff, 0, 48)};
 		const int n = 400;
+		const bool threads = argc > 2 && !strcmp(argv[2], "--threads");
+		if (threads) Q2_SetThreadedRaster(true);
 		const uint64_t t0 = q2_clock_ns();
 		for (int i = 0; i < n; ++i)
 		{
-			if ((i & 7) == 0) std::fill(gQ2Depth, gQ2Depth + 320 * 240, (u16)0xffff);
+			if ((i & 7) == 0) Q2_RasterClearDepth();
 			r.Tri(bt, true);
 		}
+		Q2_RasterFinish();
 		const double ms = (q2_clock_ns() - t0) / 1e6;
-		printf("%d half-screen triangles: %.1f ms, %.1f Mpixel/s\n", n, ms, n * 320.0 * 240 / 2 / (ms * 1000));
+		printf("%d half-screen triangles%s: %.1f ms, %.1f Mpixel/s\n", n, threads ? " (raster thread)" : "", ms,
+		       n * 320.0 * 240 / 2 / (ms * 1000));
+		if (threads) Q2_SetThreadedRaster(false);
 		return 0;
 	}
 	if (argc > 1)

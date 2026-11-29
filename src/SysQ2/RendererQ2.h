@@ -28,5 +28,11 @@ extern u16 *gQ2Depth;
 extern int gQ2Width, gQ2Height;
 void Q2_AllocateFrameBuffers(int w, int h);
 int Q2_TakeTriangleCount();
+// Rasterise on a second thread (the X2000's second core). With it on, call
+// Q2_RasterFinish() before reading or writing the frame outside the renderer.
+void Q2_SetThreadedRaster(bool on);
+void Q2_RasterFinish();
+void Q2_RasterClearColour(u32 xrgb);
+void Q2_RasterClearDepth();
 
 #endif

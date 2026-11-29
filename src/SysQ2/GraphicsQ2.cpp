@@ -55,14 +55,11 @@ public:
 	void ClearAllSurfaces() override { ClearToBlack(); }
 	void ClearToBlack() override
 	{
-		std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, 0u);
+		Q2_RasterClearColour(0);
 		ClearZBuffer();
 	}
-	void ClearZBuffer() override { std::fill(gQ2Depth, gQ2Depth + gQ2Width * gQ2Height, (u16)0xffff); }
-	void ClearColBuffer(const c32 &colour) override
-	{
-		std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, ToXRGB(colour));
-	}
+	void ClearZBuffer() override { Q2_RasterClearDepth(); }
+	void ClearColBuffer(const c32 &colour) override { Q2_RasterClearColour(ToXRGB(colour)); }
 	void ClearColBufferAndDepth(const c32 &colour) override
 	{
 		ClearColBuffer(colour);
@@ -74,7 +71,11 @@ public:
 		glScissor(0, 0, gQ2Width, gQ2Height);
 	}
 	void EndFrame() override {}
-	void UpdateFrame(bool) override { Q2_ShowFrame(gQ2Color, gQ2Width, gQ2Height); }
+	void UpdateFrame(bool) override
+	{
+		Q2_RasterFinish();
+		Q2_ShowFrame(gQ2Color, gQ2Width, gQ2Height);
+	}
 	void GetScreenSize(u32 *width, u32 *height) const override
 	{
 		*width = (u32)gQ2Width;
@@ -170,6 +171,7 @@ private:
 		const u32 base = origin & 0x00ffffff;
 		if (base + width * height * bpp > gRamSize) return;
 		const u8 *ram = g_pu8RamBase;
+		Q2_RasterFinish();
 		if (const char *dump = getenv("Q2N64_FBDUMP"))
 		{
 			// Test aid: the VI buffer at its own size, as PPM.

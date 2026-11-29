@@ -18,7 +18,7 @@ defs=(-DDAEDALUS_Q2 -DDAEDALUS_POSIX -DDAEDALUS_GL -DDAEDALUS_ENDIAN_LITTLE -DDA
       -DDAEDALUS_ACCURATE_TMEM '-DDAEDALUS_CONFIG_VERSION="Q2"' -D_USE_MATH_DEFINES -DNDEBUG)
 inc=(-I"$root/src" -I"$dsrc" -isystem "$glm" -isystem "$zlib")
 if [ -n "${HOST:-}" ]; then
-    out=build/host
+    out=build/host${HOST_SAN:+-san}
     cc=(clang -g -O1 ${HOST_SAN:-})
     cxx=(clang++ -g -O1 -std=gnu++23 ${HOST_SAN:-})
     arch_files=("$dsrc"/DynaRec/dummy/*.cpp)

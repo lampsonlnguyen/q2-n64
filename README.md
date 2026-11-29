@@ -57,6 +57,7 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 - **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
 - **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
 - **Resolution**: Full (320×240) or Half (160×120, a quarter of the pixels to draw, shown at 2×). Takes effect from the next game you start.
+- **Drawing**: Second core (default) or Same core. With the second core, the emulation thread queues triangles and a raster thread draws them on the X2000's other core, so drawing a frame overlaps emulating the next one.
 - **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
 - **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear).
 - **Wheel**: C-left/C-right, or steering the stick.
@@ -66,7 +67,7 @@ In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGame
 
 ## Limits
 
-- Speed is unknown on the Q2 itself. The rasteriser and the 32-bit dynarec do a lot of work for a 1.2 GHz core.
+- Speed is unknown on the Q2 itself. The rasteriser and the 32-bit dynarec do a lot of work for a 1.2 GHz core; drawing on the second core, half resolution and frame skip are the levers.
 - High-level emulation: games or scenes that need low-level RSP/RDP emulation (custom microcode, frame-buffer effects) draw wrongly or not at all.
 - N64 doubles are kept as single-precision floats, as on the PSP; 64-bit multiplies keep 64 bits, not 128. The few games that depend on these may misbehave.
 - ROMs up to 32 MB load into memory; larger ones stream through an 8 MB cache and run slower.
@@ -86,14 +87,14 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 | `bash tools/build.sh` | Builds `dist/.n64/q2-n64` (MIPS) |
 | `bash tools/package.sh` | Packs `dist/n64.zip` |
 | `HOST=1 bash tools/build.sh` | Builds the x86-64 player and `build/host/raster-test` |
-| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending (`--bench` times it) |
+| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending (`--bench [--threads]` times it) |
 | `build/host/hle-test` | Runs a hand-built F3DEX2 display list through Daedalus' HLE and checks the picture, at full and half resolution |
 | `RASTER_TEST=1 bash tools/build.sh` | Also builds `build/q2/raster-test` and `build/q2/hle-test` for the Q2 or `qemu-mipsel` |
 | `make check N64_TESTS=... Q2_ROOTFS=...` | Runs [PeterLemon's CPU test ROMs](https://github.com/PeterLemon/N64) on the MIPS build under `qemu-mipsel -cpu P5600` |
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. A `v*` tag publishes `n64.zip` as a release.
 
-Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, and `--rom file` to skip the list.
+Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, and `Q2N64_NOTHREADS=1` (draw on the emulation thread), and `--rom file` to skip the list.
 
 ### How the dynarec runs on the Q2
 

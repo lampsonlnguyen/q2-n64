@@ -25,6 +25,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 
@@ -36,8 +41,10 @@ u32 *gQ2Color = nullptr;   // XRGB8888
 u16 *gQ2Depth = nullptr;   // 0 near .. 0xffff far
 int  gQ2Width = 0, gQ2Height = 0;
 
+void Q2_RasterFinish();
 void Q2_AllocateFrameBuffers(int w, int h)
 {
+	Q2_RasterFinish();
 	delete[] gQ2Color;
 	delete[] gQ2Depth;
 	gQ2Width = w;
@@ -60,7 +67,8 @@ float gProjection[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 void glEnable(GLenum) {}
 void glDisable(GLenum) {}
 void glCullFace(GLenum) {}
-void glShadeModel(GLenum mode) { gFlatShade = mode == GL_FLAT; }
+void Q2_MarkRasterStateDirty();
+void glShadeModel(GLenum mode) { gFlatShade = mode == GL_FLAT; Q2_MarkRasterStateDirty(); }
 void glFogf(GLenum, GLfloat) {}
 void glFogfv(GLenum, const GLfloat *) {}
 void glTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) {}
@@ -75,6 +83,7 @@ void glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 void glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
 {
 	gScissor = {x, gQ2Height - y - h, x + w, gQ2Height - y};
+	Q2_MarkRasterStateDirty();
 }
 void sceGuSetMatrix(EGuMatrixType type, const ScePspFMatrix4 *mtx)
 {
@@ -137,8 +146,11 @@ struct State
 	int consts[S_COUNT][4];
 	TexUnit tex[2];
 	bool have_tex[2];
+	Rect scissor;      // copied from the GL state when triangles are submitted
+	bool flat;
 };
 State gState;
+bool gStateDirty = true;   // gState changed since the rasteriser last received it
 
 inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
@@ -218,7 +230,7 @@ struct SVtx
 	float r, g, b, a;  // 0..255
 };
 
-int gTrianglesDrawn;
+std::atomic<int> gTrianglesDrawn;
 } // namespace
 
 // ---- pixel pipeline ---------------------------------------------------------------
@@ -336,9 +348,8 @@ inline void ShadePixel(const State &st, int (&src)[S_COUNT][4], int x, u32 *cdst
 }
 
 // Rasterises one triangle with the top-left fill rule, sampling at pixel centres.
-void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
+void RasterTriangle(const State &st, const SVtx &a, const SVtx &b, const SVtx &c)
 {
-	const State &st = gState;
 	const SVtx *v0 = &a, *v1 = &b, *v2 = &c;
 	if (v1->y < v0->y) std::swap(v0, v1);
 	if (v2->y < v0->y) std::swap(v0, v2);
@@ -348,8 +359,8 @@ void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
 	if (!(fabsf(area) > 1e-6f)) return;
 	const float inv_area = 1.0f / area;
 
-	const Rect clip = {std::max(gScissor.l, 0), std::max(gScissor.t, 0),
-	                   std::min(gScissor.r, gQ2Width), std::min(gScissor.b, gQ2Height)};
+	const Rect clip = {std::max(st.scissor.l, 0), std::max(st.scissor.t, 0),
+	                   std::min(st.scissor.r, gQ2Width), std::min(st.scissor.b, gQ2Height)};
 	int y_start = std::max((int)ceilf(v0->y - 0.5f), clip.t);
 	int y_end = std::min((int)ceilf(v2->y - 0.5f), clip.b);
 	if (y_start >= y_end) return;
@@ -366,7 +377,7 @@ void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
 	grad(v0->w, v1->w, v2->w, wx, wy);
 	grad(v0->s, v1->s, v2->s, sx, sy);
 	grad(v0->t, v1->t, v2->t, tx, ty);
-	const bool flat = gFlatShade && st.cycle != CYCLE_FILL;
+	const bool flat = st.flat && st.cycle != CYCLE_FILL;
 	if (flat)
 	{
 		rx = ry = gx = gy = bx = by = ax = ay = 0;
@@ -460,6 +471,195 @@ void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
 }
 } // namespace
 
+// ---- the raster thread ---------------------------------------------------------------
+// With threading on, the emulation thread (CPU, display lists, T&L) only queues
+// screen-space triangles, state changes and clears; a second thread rasterises them,
+// on the X2000's second core. The queue is a single-producer, single-consumer byte
+// ring. Everything that reads or writes the frame directly first calls
+// Q2_RasterFinish(), and the textures a queued state points at are kept alive until then.
+namespace
+{
+enum : u8 { CMD_WRAP = 1, CMD_STATE, CMD_TRI, CMD_CLEAR_COLOUR, CMD_CLEAR_DEPTH };
+constexpr size_t kRingSize = 1u << 20;
+u8 *gRing;
+std::atomic<size_t> gRingHead{0}, gRingTail{0};   // bytes written / consumed (monotonic)
+std::mutex gRingMutex;
+std::condition_variable gRingWake, gRingDrained;
+std::atomic<bool> gWorkerSleeping{false}, gWorkerStop{false};
+std::thread gWorker;
+bool gThreaded;
+std::vector<std::shared_ptr<CNativeTexture>> gKeepAlive;
+
+struct TriCmd { SVtx v[3]; };
+
+inline size_t Align8(size_t n) { return (n + 7) & ~size_t(7); }
+
+void ClearColourNow(u32 c) { std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, c); }
+void ClearDepthNow() { std::fill(gQ2Depth, gQ2Depth + gQ2Width * gQ2Height, (u16)0xffff); }
+
+void WorkerLoop()
+{
+	State st{};
+	for (;;)
+	{
+		size_t tail = gRingTail.load(std::memory_order_relaxed);
+		size_t head = gRingHead.load(std::memory_order_acquire);
+		if (tail == head)
+		{
+			std::unique_lock<std::mutex> lock(gRingMutex);
+			gRingDrained.notify_all();
+			gWorkerSleeping.store(true);
+			gRingWake.wait(lock, [] {
+				return gWorkerStop.load() || gRingHead.load(std::memory_order_acquire) != gRingTail.load(std::memory_order_relaxed);
+			});
+			gWorkerSleeping.store(false);
+			if (gWorkerStop.load() && gRingHead.load() == gRingTail.load()) return;
+			continue;
+		}
+		const u8 *p = gRing + (tail % kRingSize);
+		size_t used = 8;
+		switch (p[0])
+		{
+		case CMD_WRAP: used = kRingSize - (tail % kRingSize); break;
+		case CMD_STATE: memcpy(&st, p + 8, sizeof st); used = Align8(8 + sizeof st); break;
+		case CMD_TRI:
+		{
+			const TriCmd *t = reinterpret_cast<const TriCmd *>(p + 8);
+			RasterTriangle(st, t->v[0], t->v[1], t->v[2]);
+			used = Align8(8 + sizeof(TriCmd));
+			break;
+		}
+		case CMD_CLEAR_COLOUR: { u32 c; memcpy(&c, p + 4, 4); ClearColourNow(c); break; }
+		case CMD_CLEAR_DEPTH: ClearDepthNow(); break;
+		}
+		gRingTail.store(tail + used, std::memory_order_release);
+	}
+}
+
+// Reserves bytes in the ring, waiting for the raster thread when it is full.
+u8 *Reserve(size_t bytes)
+{
+	size_t head = gRingHead.load(std::memory_order_relaxed);
+	size_t offset = head % kRingSize;
+	if (offset + bytes > kRingSize)
+	{
+		// No room before the end: mark the rest as skipped and start at the beginning.
+		while (head + (kRingSize - offset) - gRingTail.load(std::memory_order_acquire) > kRingSize - 64) std::this_thread::yield();
+		gRing[offset] = CMD_WRAP;
+		head += kRingSize - offset;
+		gRingHead.store(head, std::memory_order_release);
+		offset = 0;
+	}
+	while (head + bytes - gRingTail.load(std::memory_order_acquire) > kRingSize - 64)
+	{
+		if (gWorkerSleeping.load()) { std::lock_guard<std::mutex> lock(gRingMutex); gRingWake.notify_one(); }
+		std::this_thread::yield();
+	}
+	return gRing + offset;
+}
+
+void Commit(size_t bytes)
+{
+	gRingHead.store(gRingHead.load(std::memory_order_relaxed) + bytes, std::memory_order_release);
+	if (gWorkerSleeping.load())
+	{
+		std::lock_guard<std::mutex> lock(gRingMutex);
+		gRingWake.notify_one();
+	}
+}
+
+void SendState()
+{
+	gState.scissor = gScissor;
+	gState.flat = gFlatShade;
+	gStateDirty = false;
+	if (!gThreaded) return;
+	const size_t bytes = Align8(8 + sizeof(State));
+	u8 *p = Reserve(bytes);
+	p[0] = CMD_STATE;
+	memcpy(p + 8, &gState, sizeof(State));
+	Commit(bytes);
+}
+
+// The one way triangles leave the emulation thread.
+void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
+{
+	if (gStateDirty) SendState();
+	if (!gThreaded)
+	{
+		RasterTriangle(gState, a, b, c);
+		return;
+	}
+	const size_t bytes = Align8(8 + sizeof(TriCmd));
+	u8 *p = Reserve(bytes);
+	p[0] = CMD_TRI;
+	TriCmd *t = reinterpret_cast<TriCmd *>(p + 8);
+	t->v[0] = a; t->v[1] = b; t->v[2] = c;
+	Commit(bytes);
+}
+
+void KeepTexture(const std::shared_ptr<CNativeTexture> &t)
+{
+	if (gThreaded && t && (gKeepAlive.empty() || gKeepAlive.back() != t)) gKeepAlive.push_back(t);
+}
+} // namespace
+
+void Q2_MarkRasterStateDirty() { gStateDirty = true; }
+
+void Q2_RasterFinish()
+{
+	if (!gThreaded) return;
+	if (gRingHead.load() != gRingTail.load())
+	{
+		std::unique_lock<std::mutex> lock(gRingMutex);
+		gRingWake.notify_one();
+		gRingDrained.wait(lock, [] { return gRingHead.load() == gRingTail.load(); });
+	}
+	gKeepAlive.clear();
+}
+
+void Q2_RasterClearColour(u32 xrgb)
+{
+	if (!gThreaded) { ClearColourNow(xrgb); return; }
+	u8 *p = Reserve(8);
+	p[0] = CMD_CLEAR_COLOUR;
+	memcpy(p + 4, &xrgb, 4);
+	Commit(8);
+}
+
+void Q2_RasterClearDepth()
+{
+	if (!gThreaded) { ClearDepthNow(); return; }
+	u8 *p = Reserve(8);
+	p[0] = CMD_CLEAR_DEPTH;
+	Commit(8);
+}
+
+void Q2_SetThreadedRaster(bool on)
+{
+	if (on == gThreaded) return;
+	if (on)
+	{
+		if (!gRing) gRing = static_cast<u8 *>(aligned_alloc(64, kRingSize));
+		gRingHead = gRingTail = 0;
+		gWorkerStop = false;
+		gWorker = std::thread(WorkerLoop);
+		gThreaded = true;
+	}
+	else
+	{
+		Q2_RasterFinish();
+		{
+			std::lock_guard<std::mutex> lock(gRingMutex);
+			gWorkerStop = true;
+			gRingWake.notify_one();
+		}
+		gWorker.join();
+		gThreaded = false;
+	}
+	gStateDirty = true;
+}
+
 // ---- RendererQ2 ---------------------------------------------------------------------
 void RendererQ2::RestoreRenderStates()
 {
@@ -473,6 +673,7 @@ static inline int MakeMirror(u32 mirror, u32 m) { return (mirror && m) ? (1 << m
 void RendererQ2::PrepareRenderState(bool disable_zbuffer)
 {
 	State &st = gState;
+	gStateDirty = true;
 	if (disable_zbuffer)
 	{
 		st.ztest = st.zwrite = false;
@@ -585,6 +786,7 @@ void RendererQ2::PrepareRenderState(bool disable_zbuffer)
 		const u8 tile_idx = mActiveTile[i];
 		const RDP_Tile &rdp_tile = gRDPStateManager.GetTile(tile_idx);
 		const RDP_TileSize &tile_size = gRDPStateManager.GetTileSize(tile_idx);
+		KeepTexture(texture);
 		t.texels = static_cast<const u32 *>(texture->GetData());
 		t.stride = (int)(texture->GetStride() / 4);
 		t.wmask = (int)texture->GetCorrectedWidth() - 1;
@@ -649,6 +851,7 @@ void RendererQ2::RenderTriangles(DaedalusVtx *p_vertices, u32 num_vertices, bool
 	}
 	PrepareRenderState(disable_zbuffer);
 	gState.persp = true;
+	gStateDirty = true;
 
 	// Hack to fix the sun in Zelda OOT/MM (as RendererGL).
 	const f32 uv_scale = (g_ROM.ZELDA_HACK && (gRDPOtherMode.L == 0x0c184241)) ? 16.f : 32.f;
@@ -691,6 +894,7 @@ void RendererQ2::RenderTriangles(DaedalusVtx *p_vertices, u32 num_vertices, bool
 void RendererQ2::DrawQuad(float x0, float y0, float x1, float y1, float depth, const TexCoord uv[4], u32 colour)
 {
 	gState.persp = false;
+	gStateDirty = true;
 	const float z = Clamp01((depth + 1.f) * 0.5f);
 	SVtx v[4];
 	const float xs[4] = {x0, x1, x0, x1}, ys[4] = {y0, y0, y1, y1};
@@ -749,6 +953,7 @@ void RendererQ2::Draw2DTexture(f32 x0, f32 y0, f32 x1, f32 y1, f32 u0, f32 v0, f
 	gRDPOtherMode.cycle_type = CYCLE_COPY;
 	PrepareRenderState(false);
 	State &st = gState;
+	KeepTexture(texture);
 	TexUnit &t = st.tex[0];
 	t.texels = static_cast<const u32 *>(texture->GetData());
 	t.stride = (int)(texture->GetStride() / 4);
@@ -773,6 +978,7 @@ void RendererQ2::Draw2DTextureR(f32 x0, f32 y0, f32 x1, f32 y1, f32 x2, f32 y2, 
 	gRDPOtherMode.cycle_type = CYCLE_COPY;
 	PrepareRenderState(false);
 	State &st = gState;
+	KeepTexture(texture);
 	TexUnit &tu = st.tex[0];
 	tu.texels = static_cast<const u32 *>(texture->GetData());
 	tu.stride = (int)(texture->GetStride() / 4);
@@ -787,6 +993,7 @@ void RendererQ2::Draw2DTextureR(f32 x0, f32 y0, f32 x1, f32 y1, f32 x2, f32 y2, 
 	st.blend = BLEND_ALPHA;
 	st.alpha_ref = 1;
 	st.persp = false;
+	gStateDirty = true;
 	const float xs[4] = {N64ToScreenX(x0), N64ToScreenX(x1), N64ToScreenX(x2), N64ToScreenX(x3)};
 	const float ys[4] = {N64ToScreenY(y0), N64ToScreenY(y1), N64ToScreenY(y2), N64ToScreenY(y3)};
 	const TexCoord uvs[4] = {TexCoord(0.f, 0.f), TexCoord(s, 0.f), TexCoord(s, t), TexCoord(0.f, t)};
@@ -801,9 +1008,8 @@ void RendererQ2::Draw2DTextureR(f32 x0, f32 y0, f32 x1, f32 y1, f32 x2, f32 y2, 
 
 int Q2_TakeTriangleCount()
 {
-	int n = gTrianglesDrawn;
-	gTrianglesDrawn = 0;
-	return n;
+	Q2_RasterFinish();
+	return gTrianglesDrawn.exchange(0);
 }
 
 bool CreateRenderer()
@@ -815,6 +1021,7 @@ bool CreateRenderer()
 
 void DestroyRenderer()
 {
+	Q2_RasterFinish();
 	delete gRendererQ2;
 	gRendererQ2 = nullptr;
 	gRenderer = nullptr;

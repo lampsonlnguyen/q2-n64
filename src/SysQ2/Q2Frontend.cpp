@@ -63,6 +63,7 @@ struct Settings
 	int slot = 0;
 	int wheel = 0;       // 0: wheel turns C-left/C-right, 1: wheel steers the stick
 	int resolution = 0;  // 0: 320x240, 1: 160x120 (a quarter of the pixels to draw)
+	int threads = 1;     // 1: draw on the second core
 	std::string last_rom;
 } gSettings;
 
@@ -82,6 +83,7 @@ void LoadSettings()
 		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
 		else if (k == "resolution") gSettings.resolution = std::clamp(n, 0, 1);
+		else if (k == "threads") gSettings.threads = std::clamp(n, 0, 1);
 		else if (k == "last") gSettings.last_rom = v;
 	}
 }
@@ -90,11 +92,12 @@ void SaveSettings()
 {
 	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
 	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
-	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\nlast=" << gSettings.last_rom << "\n";
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\nthreads=" << gSettings.threads << "\nlast=" << gSettings.last_rom << "\n";
 }
 
 void ApplySettings()
 {
+	Q2_SetThreadedRaster(gSettings.threads != 0 && !getenv("Q2N64_NOTHREADS"));
 	gFrameskipValue = (EFrameskipValue)gSettings.frameskip;
 	gGlobalPreferences.ForceLinearFilter = gSettings.filter != 0;
 }
@@ -596,7 +599,7 @@ const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
 bool RunGameMenu()
 {
 	q2_audio_reset();
-	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_SCREEN, R_FILTER, R_WHEEL, R_QUIT, R_COUNT };
+	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_QUIT, R_COUNT };
 	int selected = 0, scroll = 0;
 	std::vector<u32> frozen(gCanvas, gCanvas + kW * kH);
 	std::string status;
@@ -618,6 +621,7 @@ bool RunGameMenu()
 		rows[R_SPEED] = {"Frame skip", kFrameskipNames[gSettings.frameskip]};
 		const bool res_now = (gQ2Width == kGameW) == (gSettings.resolution == 0);
 		rows[R_RES] = {"Resolution", std::string(gSettings.resolution ? "Half" : "Full") + (res_now ? "" : " (next game)")};
+		rows[R_THREADS] = {"Drawing", gSettings.threads ? "Second core" : "Same core"};
 		rows[R_SCREEN] = {"Screen", gSettings.screen ? "Large" : "Original"};
 		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
 		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
@@ -648,6 +652,7 @@ bool RunGameMenu()
 		case R_SLOT: gSettings.slot = (gSettings.slot + 1) % 10; break;
 		case R_SPEED: gSettings.frameskip = (gSettings.frameskip + 1) % 5; ApplySettings(); break;
 		case R_RES: gSettings.resolution ^= 1; break;
+		case R_THREADS: gSettings.threads ^= 1; ApplySettings(); break;
 		case R_SCREEN: gSettings.screen ^= 1; break;
 		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
 		case R_WHEEL: gSettings.wheel ^= 1; break;
@@ -917,6 +922,7 @@ int main(int argc, char **argv)
 		q2_audio_reset();
 		if (direct_rom || q2_quitting) break;
 	}
+	Q2_SetThreadedRaster(false);
 	System_Finalize();
 	q2_platform_close();
 	return 0;
