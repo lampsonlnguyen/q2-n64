@@ -178,8 +178,9 @@ int main(int argc, char **argv)
 		DaedalusVtx bt[3] = {V(-1.2f, 1.2f, -0.5f, 0xff80c0ff, 0, 0), V(1.2f, 1.2f, 0.5f, 0xffffffff, 64, 0),
 		                     V(-1.2f, -1.2f, 0.5f, 0xff4080ff, 0, 48)};
 		const int n = 400;
-		const bool threads = argc > 2 && !strcmp(argv[2], "--threads");
-		if (threads) Q2_SetThreadedRaster(true);
+		// --threads [N]: N drawing threads (2 by default), as the player's Drawing setting.
+		const int threads = argc > 2 && !strcmp(argv[2], "--threads") ? (argc > 3 ? atoi(argv[3]) : 2) : 0;
+		if (threads) Q2_SetThreadedRaster(threads);
 		const uint64_t t0 = q2_clock_ns();
 		for (int i = 0; i < n; ++i)
 		{
@@ -188,9 +189,9 @@ int main(int argc, char **argv)
 		}
 		Q2_RasterFinish();
 		const double ms = (q2_clock_ns() - t0) / 1e6;
-		printf("%d half-screen triangles%s: %.1f ms, %.1f Mpixel/s\n", n, threads ? " (raster thread)" : "", ms,
+		printf("%d half-screen triangles (%d drawing threads): %.1f ms, %.1f Mpixel/s\n", n, threads, ms,
 		       n * 320.0 * 240 / 2 / (ms * 1000));
-		if (threads) Q2_SetThreadedRaster(false);
+		if (threads) Q2_SetThreadedRaster(0);
 		return 0;
 	}
 	if (argc > 1)

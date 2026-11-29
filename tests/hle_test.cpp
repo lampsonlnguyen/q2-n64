@@ -212,14 +212,21 @@ int main(int argc, char **argv)
 	Expect(G(hgreen) > 200 && R(hgreen) < 70, "half resolution: green corner");
 	Expect(G(htex) > 200 && R(htex) < 40, "half resolution: texture's first block");
 	Expect(R(hbg) == 0x42, "half resolution: background");
-	// And with the raster thread (the player's default on the Q2).
-	Q2_SetThreadedRaster(true);
-	gGraphicsPlugin->ProcessDList();
-	Q2_RasterFinish();
-	Expect(Px(10, 7) == hred && Px(149, 7) == hgreen && Px(114, 74) == htex && Px(158, 2) == hbg,
-	       "raster thread draws the same picture");
-	Expect(Q2_TakeTriangleCount() == 5, "raster thread draws all five triangles");
-	Q2_SetThreadedRaster(false);
+	// And with one and two drawing threads (two, in bands, is the player's default on the
+	// Q2): the same picture to the pixel.
+	const std::vector<u32> single(gQ2Color, gQ2Color + gQ2Width * gQ2Height);
+	for (int workers = 1; workers <= 2; ++workers)
+	{
+		std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, 0u);
+		Q2_SetThreadedRaster(workers);
+		gGraphicsPlugin->ProcessDList();
+		Q2_RasterFinish();
+		const bool same = std::equal(single.begin(), single.end(), gQ2Color);
+		Expect(same, workers == 1 ? "one drawing thread draws the same picture" : "two drawing threads draw the same picture");
+		const int tris = Q2_TakeTriangleCount();
+		Expect(tris == 5, workers == 1 ? "one drawing thread draws all five triangles" : "two drawing threads draw all five triangles");
+		Q2_SetThreadedRaster(0);
+	}
 	printf("%s\n", gFailures ? "FAILED" : "all passed");
 	return gFailures ? 1 : 0;
 }

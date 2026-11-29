@@ -30,7 +30,7 @@ else
     libcxx="${Q2_LIBCXX:?libc++ install prefix built for mipsel nan2008}"
     out=build/q2
     flags=(--target=mipsel-linux-gnu "--sysroot=$sysroot" -march=mips32r2 -mabi=32 -mfp64 -mnan=2008 -mabs=2008
-           -G0 -O2 -ffunction-sections -fdata-sections -D_GNU_SOURCE)
+           -G0 -O2 -ffunction-sections -fdata-sections -D_GNU_SOURCE ${Q2_CFLAGS:-})
     cc=(clang "${flags[@]}")
     cxx=(clang++ "${flags[@]}" -std=gnu++23 -nostdinc++ -isystem "$libcxx/include/c++/v1" -fno-rtti)
     arch_files=("$dsrc"/DynaRec/mips/*.cpp "$dsrc"/DynaRec/mips/DynaRecStubs.S)

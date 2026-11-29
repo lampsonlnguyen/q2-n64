@@ -2,12 +2,17 @@
 // A software rasteriser for Daedalus' HLE renderer on the Shanling Q2, which has no
 // usable 3D GPU. It follows SysGL/HLEGraphics/RendererGL.cpp: the same render state
 // (combiner mux, tile clamp/mask/mirror/shift, blender modes, alpha threshold), but
-// evaluated per pixel in integer arithmetic instead of a generated GLSL shader.
+// evaluated in integer arithmetic instead of a generated GLSL shader: each combiner state
+// is compiled into a few operations run over runs of pixels (see "pixel pipeline"), on
+// one or two drawing threads (see "the raster threads").
 //
 // Triangles arrive already clipped to the view frustum by BaseRenderer, with
 // positions to be multiplied by the matrix BaseRenderer hands sceGuSetMatrix().
 // 2D primitives (TexRect, FillRect, Draw2DTexture) arrive in screen pixels.
 #include "Base/Types.h"
+
+#include <array>
+#include <utility>
 
 #include "SysQ2/RendererQ2.h"
 #include "SysQ2/GL.h"
@@ -128,12 +133,9 @@ struct TexUnit
 	int tl_s, tl_t, br_s, br_t;   // 10.2 fixed point
 };
 
-enum { FAST_NONE, FAST_SHADE, FAST_TEX, FAST_TEX_SHADE, FAST_TEX_SHADE_ATEX };
-
 struct State
 {
 	int cycle;
-	int fast;          // a FAST_* shortcut for the combiner, or FAST_NONE
 	u8 rgb[2][4];      // a, b, c, d source indices per cycle
 	u8 alpha[2][4];
 	int blend;
@@ -148,6 +150,7 @@ struct State
 	bool have_tex[2];
 	Rect scissor;      // copied from the GL state when triangles are submitted
 	bool flat;
+	u32 serial;        // changes with every state sent to the rasteriser
 };
 State gState;
 bool gStateDirty = true;   // gState changed since the rasteriser last received it
@@ -234,122 +237,317 @@ std::atomic<int> gTrianglesDrawn;
 } // namespace
 
 // ---- pixel pipeline ---------------------------------------------------------------
+// A triangle is drawn a row at a time, in runs of up to kSpan pixels, one stage at a time
+// over the whole run: depth test (keeping the pixels that pass), texture fetches, shade,
+// the combiner, the alpha test and the blender. Each combiner state is compiled once into
+// a few operations on planes of kSpan values, with constant sources folded and
+// pass-throughs (X - X, * 0, (A - B) * 1 + B) turned into references, so a pixel pays for
+// the arithmetic its combiner needs and not for decoding the combiner. The arithmetic is the
+// RDP's as RendererGL does it: clamp((A - B) * (C + C/128) / 256 + D), C in 0..255.
 namespace
 {
-inline void ShadePixel(const State &st, int (&src)[S_COUNT][4], int x, u32 *cdst, u16 *zdst, int zi,
-                       float s, float t, int r, int g, int b, int a)
+constexpr int kSpan = 64;
+constexpr int kConstPlanes = 64;
+
+enum : u8 { OP_GEN, OP_MUL, OP_MULK, OP_LERP, OP_LERPK };
+
+struct Op
 {
-	(void)x;
-	if (st.ztest && zi - st.zbias > (int)*zdst) return;
-	int out[4];
+	u8 kind;
+	const int *a, *b, *c, *d;
+	int k;      // C + C/128 when C is a constant (OP_MULK, OP_LERPK)
+	int *out;
+};
+
+// Point sampling, specialised on the tile's clamp and mirror settings and on a power-of-two
+// row stride. Same result as FetchPoint: ApplyShift is (c << left) >> right with one of
+// them zero, and ((c >> 3) - tl) >> 2 is (c - (tl << 3)) >> 5 for a whole tl.
+struct PointSetup
+{
+	const u32 *texels;
+	int ls_s, rs_s, ls_t, rs_t;
+	int lo_s, hi_s, lo_t, hi_t;   // clamp bounds (10.5)
+	int base_s, base_t;           // tl << 3
+	int mir_s, mir_t;             // mirror bit
+	int msk_s, msk_t;             // mask & (corrected size - 1)
+	int stride, stride_shift;
+};
+
+struct RasterCtx;
+using PointFn = void (*)(const PointSetup &, const RasterCtx &, int (*)[kSpan], int);
+PointFn SetupPoint(const TexUnit &t, PointSetup &p);
+
+struct RasterCtx
+{
+	u32 serial = ~0u;           // the State::serial the program was compiled for
+	Op ops[8];
+	int nops = 0;
+	const int *out[4] = {};     // the combined colour's planes, per channel
+	bool fetch[2] = {}, copy = false, skip = false, shade_rgb = false, shade_a = false;
+	PointSetup point[2];
+	PointFn point_fn[2] = {};
+
+	int tex[2][4][kSpan];
+	int shade[4][kSpan];
+	int scratch[8][kSpan];
+	int const_val[kConstPlanes];
+	int const_plane[kConstPlanes][kSpan];
+	int nconst = 0;
+	int si[kSpan], ti[kSpan];   // texture coordinates (10.5) of the run's pixels
+	int zi[kSpan];              // depth of the pixels kept
+	u8 idx[kSpan];              // run offsets of the pixels kept
+	u8 sel[kSpan];              // after the alpha test
+};
+
+const int *ConstPlane(RasterCtx &cx, int v)
+{
+	for (int i = 0; i < cx.nconst; ++i)
+		if (cx.const_val[i] == v) return cx.const_plane[i];
+	const int i = cx.nconst++;
+	cx.const_val[i] = v;
+	std::fill(cx.const_plane[i], cx.const_plane[i] + kSpan, v);
+	return cx.const_plane[i];
+}
+
+bool IsConst(const RasterCtx &cx, const int *p, int *v)
+{
+	const int *base = &cx.const_plane[0][0];
+	if (p < base || p >= base + kConstPlanes * kSpan) return false;
+	*v = *p;
+	return true;
+}
+
+const int *Emit(RasterCtx &cx, const int *a, const int *b, const int *c, const int *d)
+{
+	int av, bv, cv, dv;
+	const bool ka = IsConst(cx, a, &av), kb = IsConst(cx, b, &bv), kc = IsConst(cx, c, &cv), kd = IsConst(cx, d, &dv);
+	if (ka && kb && kc && kd) return ConstPlane(cx, clamp255((((av - bv) * (cv + (cv >> 7))) >> 8) + dv));
+	if (a == b || (kc && cv == 0)) return d;          // sources and outputs are all 0..255
+	if (kc && cv == 255 && b == d) return a;
+	Op &op = cx.ops[cx.nops];
+	op.a = a; op.b = b; op.c = c; op.d = d;
+	op.k = kc ? cv + (cv >> 7) : 0;
+	op.out = cx.scratch[cx.nops];
+	if (kb && bv == 0 && kd && dv == 0) op.kind = kc ? OP_MULK : OP_MUL;
+	else if (b == d) op.kind = kc ? OP_LERPK : OP_LERP;
+	else op.kind = OP_GEN;
+	++cx.nops;
+	return op.out;
+}
+
+void Compile(RasterCtx &cx, const State &st)
+{
+	cx.serial = st.serial;
+	cx.nops = 0;
+	if (cx.nconst > kConstPlanes - 32) cx.nconst = 0;   // room for this state's constants
+	const int *src[S_COUNT][4];
+	for (int s = 0; s < S_COUNT; ++s)
+		for (int ch = 0; ch < 4; ++ch) src[s][ch] = ConstPlane(cx, st.consts[s][ch]);
+	cx.copy = st.cycle == CYCLE_COPY;
+	cx.skip = cx.copy && !st.have_tex[0];
+	cx.fetch[0] = cx.copy ? st.have_tex[0] : st.need_tex[0];
+	cx.fetch[1] = !cx.copy && st.need_tex[1];
+	for (int u = 0; u < 2; ++u)
+		if (cx.fetch[u])
+			for (int ch = 0; ch < 4; ++ch)
+			{
+				src[u ? S_TEX1 : S_TEX0][ch] = cx.tex[u][ch];
+				src[u ? S_TEX1_A : S_TEX0_A][ch] = cx.tex[u][3];
+			}
+	for (int ch = 0; ch < 4; ++ch) { src[S_SHADE][ch] = cx.shade[ch]; src[S_SHADE_A][ch] = cx.shade[3]; }
+	for (int u = 0; u < 2; ++u)
+		cx.point_fn[u] = cx.fetch[u] && !cx.copy && !st.bilerp ? SetupPoint(st.tex[u], cx.point[u]) : nullptr;
+
 	if (st.cycle == CYCLE_FILL)
-	{
-		out[0] = r; out[1] = g; out[2] = b; out[3] = a;
-	}
-	else if (st.cycle == CYCLE_COPY)
-	{
-		if (!st.have_tex[0]) return;
-		Unpack(FetchCopy(st.tex[0], (int)s, (int)t), out);
-	}
-	else if (st.fast != FAST_NONE)
-	{
-		// Common one-cycle combiners, without the general source table.
-		int tc[4] = {255, 255, 255, 255};
-		if (st.fast != FAST_SHADE)
-			Unpack(st.bilerp ? FetchBilinear(st.tex[0], (int)s, (int)t) : FetchPoint(st.tex[0], (int)s, (int)t), tc);
-		switch (st.fast)
-		{
-		case FAST_SHADE: out[0] = r; out[1] = g; out[2] = b; out[3] = a; break;
-		case FAST_TEX: out[0] = tc[0]; out[1] = tc[1]; out[2] = tc[2]; out[3] = tc[3]; break;
-		case FAST_TEX_SHADE:
-			out[0] = (tc[0] * (r + (r >> 7))) >> 8;
-			out[1] = (tc[1] * (g + (g >> 7))) >> 8;
-			out[2] = (tc[2] * (b + (b >> 7))) >> 8;
-			out[3] = (tc[3] * (a + (a >> 7))) >> 8;
-			break;
-		case FAST_TEX_SHADE_ATEX:
-			out[0] = (tc[0] * (r + (r >> 7))) >> 8;
-			out[1] = (tc[1] * (g + (g >> 7))) >> 8;
-			out[2] = (tc[2] * (b + (b >> 7))) >> 8;
-			out[3] = tc[3];
-			break;
-		}
-	}
+		for (int ch = 0; ch < 4; ++ch) cx.out[ch] = cx.shade[ch];
+	else if (cx.copy)
+		for (int ch = 0; ch < 4; ++ch) cx.out[ch] = cx.tex[0][ch];
 	else
 	{
-		int si = (int)s, ti = (int)t;
-		if (st.need_tex[0])
-		{
-			u32 c = st.bilerp ? FetchBilinear(st.tex[0], si, ti) : FetchPoint(st.tex[0], si, ti);
-			Unpack(c, src[S_TEX0]);
-			int al = src[S_TEX0][3];
-			src[S_TEX0_A][0] = src[S_TEX0_A][1] = src[S_TEX0_A][2] = src[S_TEX0_A][3] = al;
-		}
-		if (st.need_tex[1])
-		{
-			u32 c = st.bilerp ? FetchBilinear(st.tex[1], si, ti) : FetchPoint(st.tex[1], si, ti);
-			Unpack(c, src[S_TEX1]);
-			int al = src[S_TEX1][3];
-			src[S_TEX1_A][0] = src[S_TEX1_A][1] = src[S_TEX1_A][2] = src[S_TEX1_A][3] = al;
-		}
-		src[S_SHADE][0] = r; src[S_SHADE][1] = g; src[S_SHADE][2] = b; src[S_SHADE][3] = a;
-		src[S_SHADE_A][0] = src[S_SHADE_A][1] = src[S_SHADE_A][2] = src[S_SHADE_A][3] = a;
-
 		const int cycles = st.cycle == CYCLE_2CYCLE ? 2 : 1;
 		for (int c = 0; c < cycles; ++c)
 		{
-			const u8 *rs = st.rgb[c], *as = st.alpha[c];
-			// c is taken as 0..256 (255 -> 1.0), so x * 255 stays x.
-			for (int ch = 0; ch < 3; ++ch)
+			for (int ch = 0; ch < 4; ++ch)
 			{
-				const int c = src[rs[2]][ch];
-				out[ch] = clamp255((((src[rs[0]][ch] - src[rs[1]][ch]) * (c + (c >> 7))) >> 8) + src[rs[3]][ch]);
+				const u8 *sel = ch < 3 ? st.rgb[c] : st.alpha[c];
+				cx.out[ch] = Emit(cx, src[sel[0]][ch], src[sel[1]][ch], src[sel[2]][ch], src[sel[3]][ch]);
 			}
-			const int ca = src[as[2]][3];
-			out[3] = clamp255((((src[as[0]][3] - src[as[1]][3]) * (ca + (ca >> 7))) >> 8) + src[as[3]][3]);
 			if (c + 1 < cycles)
 			{
-				src[S_COMBINED][0] = out[0]; src[S_COMBINED][1] = out[1]; src[S_COMBINED][2] = out[2];
-				src[S_COMBINED][3] = out[3];
-				src[S_COMBINED_A][0] = src[S_COMBINED_A][1] = src[S_COMBINED_A][2] = src[S_COMBINED_A][3] = out[3];
+				for (int ch = 0; ch < 4; ++ch)
+				{
+					src[S_COMBINED][ch] = cx.out[ch];
+					src[S_COMBINED_A][ch] = cx.out[3];
+				}
 				// NB: tex0 becomes tex1 on the second cycle (as RendererGL, after MAME).
 				memcpy(src[S_TEX0], src[S_TEX1], sizeof src[S_TEX0]);
 				memcpy(src[S_TEX0_A], src[S_TEX1_A], sizeof src[S_TEX0_A]);
 			}
 		}
 	}
-	if (out[3] < st.alpha_ref) return;
 
-	u32 d = *cdst;
-	int dr = (d >> 16) & 0xff, dg = (d >> 8) & 0xff, db = d & 0xff;
-	switch (st.blend)
-	{
-	case BLEND_ALPHA:
-	{
-		int al = out[3] + (out[3] >> 7);   // 0..256
-		out[0] = dr + (((out[0] - dr) * al) >> 8);
-		out[1] = dg + (((out[1] - dg) * al) >> 8);
-		out[2] = db + (((out[2] - db) * al) >> 8);
-		break;
-	}
-	case BLEND_FADE:
-	{
-		int inv = 256 - (out[3] + (out[3] >> 7));
-		out[0] = (dr * inv) >> 8;
-		out[1] = (dg * inv) >> 8;
-		out[2] = (db * inv) >> 8;
-		break;
-	}
-	default:
-		break;
-	}
-	*cdst = (u32)(out[0] << 16 | out[1] << 8 | out[2]);
-	if (st.zwrite) *zdst = (u16)zi;
+	// Which shade planes the program reads.
+	auto reads = [&](const int *p) {
+		for (int ch = 0; ch < 4; ++ch)
+			if (cx.out[ch] == p) return true;
+		for (int i = 0; i < cx.nops; ++i)
+		{
+			const Op &op = cx.ops[i];
+			if (op.a == p || op.b == p || op.c == p || op.d == p) return true;
+		}
+		return false;
+	};
+	cx.shade_rgb = reads(cx.shade[0]) || reads(cx.shade[1]) || reads(cx.shade[2]);
+	cx.shade_a = reads(cx.shade[3]);
 }
 
-// Rasterises one triangle with the top-left fill rule, sampling at pixel centres.
-void RasterTriangle(const State &st, const SVtx &a, const SVtx &b, const SVtx &c)
+// Runs the combiner over the first m pixels of the planes, rounded up to a multiple of 4
+// (the planes hold kSpan values; the extra ones are never read back).
+void RunOps(const RasterCtx &cx, int m)
 {
+	const int n4 = (m + 3) & ~3;
+	for (int i = 0; i < cx.nops; ++i)
+	{
+		const Op &op = cx.ops[i];
+		const int *__restrict a = op.a, *__restrict b = op.b, *__restrict c = op.c, *__restrict d = op.d;
+		int *__restrict o = op.out;
+		switch (op.kind)
+		{
+		case OP_MULK:
+		{
+			const int k = op.k;
+#pragma clang loop unroll_count(4)
+			for (int j = 0; j < n4; ++j) o[j] = (a[j] * k) >> 8;
+			break;
+		}
+		case OP_MUL:
+#pragma clang loop unroll_count(4)
+			for (int j = 0; j < n4; ++j) o[j] = (a[j] * (c[j] + (c[j] >> 7))) >> 8;
+			break;
+		case OP_LERPK:
+		{
+			const int k = op.k;
+#pragma clang loop unroll_count(4)
+			for (int j = 0; j < n4; ++j) o[j] = (((a[j] - b[j]) * k) >> 8) + b[j];
+			break;
+		}
+		case OP_LERP:
+#pragma clang loop unroll_count(4)
+			for (int j = 0; j < n4; ++j) o[j] = (((a[j] - b[j]) * (c[j] + (c[j] >> 7))) >> 8) + b[j];
+			break;
+		default:
+#pragma clang loop unroll_count(4)
+			for (int j = 0; j < n4; ++j) o[j] = clamp255((((a[j] - b[j]) * (c[j] + (c[j] >> 7))) >> 8) + d[j]);
+			break;
+		}
+	}
+}
+
+// The blender and the frame and depth writes.
+template <int Blend, bool ZWrite, bool List>
+void WriteRun(const RasterCtx &cx, const int *__restrict r, const int *__restrict g, const int *__restrict b,
+              const int *__restrict a, u32 *__restrict cdst, u16 *__restrict zdst, int count)
+{
+	const u8 *__restrict idx = cx.idx, *__restrict sel = cx.sel;
+	const int *__restrict zi = cx.zi;
+	for (int q = 0; q < count; ++q)
+	{
+		const int j = List ? sel[q] : q;
+		const int k = idx[j];
+		int o0 = r[j], o1 = g[j], o2 = b[j];
+		if (Blend != BLEND_OPAQUE)
+		{
+			const u32 d = cdst[k];
+			const int dr8 = (d >> 16) & 0xff, dg8 = (d >> 8) & 0xff, db8 = d & 0xff;
+			const int oa = a[j];
+			if (Blend == BLEND_ALPHA)
+			{
+				const int f = oa + (oa >> 7);   // 0..256
+				o0 = dr8 + (((o0 - dr8) * f) >> 8);
+				o1 = dg8 + (((o1 - dg8) * f) >> 8);
+				o2 = db8 + (((o2 - db8) * f) >> 8);
+			}
+			else
+			{
+				const int inv = 256 - (oa + (oa >> 7));
+				o0 = (dr8 * inv) >> 8;
+				o1 = (dg8 * inv) >> 8;
+				o2 = (db8 * inv) >> 8;
+			}
+		}
+		cdst[k] = (u32)(o0 << 16 | o1 << 8 | o2);
+		if (ZWrite) zdst[k] = (u16)zi[j];
+	}
+}
+
+using WriteFn = void (*)(const RasterCtx &, const int *, const int *, const int *, const int *, u32 *, u16 *, int);
+template <int I> constexpr WriteFn WriteFnAt = WriteRun<I % 3, ((I / 3) & 1) != 0, ((I / 6) & 1) != 0>;
+template <int... I> constexpr std::array<WriteFn, sizeof...(I)> MakeWriteFns(std::integer_sequence<int, I...>) { return {WriteFnAt<I>...}; }
+constexpr auto kWriteFns = MakeWriteFns(std::make_integer_sequence<int, 12>{});
+
+template <int Mode>   // 1: bilinear, 2: copy
+void FetchRun(const TexUnit &tu, const RasterCtx &cx, int (*planes)[kSpan], int m)
+{
+	const TexUnit t = tu;
+	int *__restrict p0 = planes[0], *__restrict p1 = planes[1], *__restrict p2 = planes[2], *__restrict p3 = planes[3];
+	for (int j = 0; j < m; ++j)
+	{
+		const int k = cx.idx[j];
+		const u32 c = Mode == 1 ? FetchBilinear(t, cx.si[k], cx.ti[k]) : FetchCopy(t, cx.si[k], cx.ti[k]);
+		p0[j] = c & 0xff; p1[j] = (c >> 8) & 0xff; p2[j] = (c >> 16) & 0xff; p3[j] = c >> 24;
+	}
+}
+
+template <bool CS, bool CT, bool MS, bool MT, bool P2>
+void FetchPointRun(const PointSetup &ps, const RasterCtx &cx, int (*planes)[kSpan], int m)
+{
+	const PointSetup p = ps;
+	int *__restrict p0 = planes[0], *__restrict p1 = planes[1], *__restrict p2 = planes[2], *__restrict p3 = planes[3];
+	const u8 *__restrict idx = cx.idx;
+	const int *__restrict si = cx.si, *__restrict ti = cx.ti;
+	for (int j = 0; j < m; ++j)
+	{
+		const int k = idx[j];
+		int s = (si[k] << p.ls_s) >> p.rs_s, t = (ti[k] << p.ls_t) >> p.rs_t;
+		if (CS) s = s < p.lo_s ? p.lo_s : s > p.hi_s ? p.hi_s : s;
+		if (CT) t = t < p.lo_t ? p.lo_t : t > p.hi_t ? p.hi_t : t;
+		int u = (s - p.base_s) >> 5, v = (t - p.base_t) >> 5;
+		if (MS && (u & p.mir_s)) u = ~u;
+		if (MT && (v & p.mir_t)) v = ~v;
+		u &= p.msk_s;
+		v &= p.msk_t;
+		const u32 c = p.texels[(P2 ? v << p.stride_shift : v * p.stride) + u];
+		p0[j] = c & 0xff; p1[j] = (c >> 8) & 0xff; p2[j] = (c >> 16) & 0xff; p3[j] = c >> 24;
+	}
+}
+
+template <int I> constexpr PointFn PointFnAt = FetchPointRun<(I & 1) != 0, (I & 2) != 0, (I & 4) != 0, (I & 8) != 0, (I & 16) != 0>;
+template <int... I> constexpr std::array<PointFn, sizeof...(I)> MakePointFns(std::integer_sequence<int, I...>) { return {PointFnAt<I>...}; }
+constexpr auto kPointFns = MakePointFns(std::make_integer_sequence<int, 32>{});
+
+PointFn SetupPoint(const TexUnit &t, PointSetup &p)
+{
+	p.texels = t.texels;
+	p.ls_s = t.shift_s < 0 ? -t.shift_s : 0; p.rs_s = t.shift_s > 0 ? t.shift_s : 0;
+	p.ls_t = t.shift_t < 0 ? -t.shift_t : 0; p.rs_t = t.shift_t > 0 ? t.shift_t : 0;
+	p.lo_s = t.tl_s << 3; p.hi_s = t.br_s << 3; p.lo_t = t.tl_t << 3; p.hi_t = t.br_t << 3;
+	p.base_s = t.tl_s << 3; p.base_t = t.tl_t << 3;
+	p.mir_s = t.mirror_s; p.mir_t = t.mirror_t;
+	p.msk_s = t.mask_s & t.wmask; p.msk_t = t.mask_t & t.hmask;
+	p.stride = t.stride;
+	const bool pow2 = t.stride > 0 && (t.stride & (t.stride - 1)) == 0;
+	p.stride_shift = pow2 ? __builtin_ctz(t.stride) : 0;
+	return kPointFns[(t.clamp_s ? 1 : 0) | (t.clamp_t ? 2 : 0) | (t.mirror_s ? 4 : 0) | (t.mirror_t ? 8 : 0) | (pow2 ? 16 : 0)];
+}
+
+RasterCtx gCtxMain;
+inline bool InBand(int y, int band);
+
+// Rasterises one triangle with the top-left fill rule, sampling at pixel centres.
+void RasterTriangle(RasterCtx &cx, const State &st, const SVtx &a, const SVtx &b, const SVtx &c, int band)
+{
+	if (cx.serial != st.serial) Compile(cx, st);
+	if (cx.skip) return;
 	const SVtx *v0 = &a, *v1 = &b, *v2 = &c;
 	if (v1->y < v0->y) std::swap(v0, v1);
 	if (v2->y < v0->y) std::swap(v0, v2);
@@ -393,13 +591,16 @@ void RasterTriangle(const State &st, const SVtx &a, const SVtx &b, const SVtx &c
 	const float r0 = flat ? cv.r : v0->r, g0 = flat ? cv.g : v0->g, b0 = flat ? cv.b : v0->b,
 	            a0 = flat ? cv.a : v0->a;
 
-	int src[S_COUNT][4];
-	memcpy(src, st.consts, sizeof src);
+	const bool tex = cx.fetch[0] || cx.fetch[1];
+	const int tex_mode = cx.copy ? 2 : st.bilerp ? 1 : 0;
+	const int alpha_ref = st.alpha_ref;
+	const int *const out_r = cx.out[0], *const out_g = cx.out[1], *const out_b = cx.out[2], *const out_a = cx.out[3];
 
 	// area > 0: v1 is right of the long edge v0->v2.
 	const bool mid_right = area > 0;
 	for (int y = y_start; y < y_end; ++y)
 	{
+		if (!InBand(y, band)) { y |= 15; continue; }   // to the end of the other thread's band
 		const float py = y + 0.5f;
 		float xl, xr;
 		const float xlong = v0->x + (py - v0->y) * (v2->x - v0->x) / (v2->y - v0->y);
@@ -414,9 +615,9 @@ void RasterTriangle(const State &st, const SVtx &a, const SVtx &b, const SVtx &c
 		if (x_start >= x_end) continue;
 
 		const float ox = x_start + 0.5f - v0->x, oy = py - v0->y;
-		// Depth and colour step in fixed point (8 and 16 fraction bits), which saves the
-		// float-to-int conversions per pixel; texture coordinates stay float, with one
-		// perspective division per 8-pixel span and linear steps in between.
+		// Depth and colour step in fixed point (8 and 16 fraction bits); texture
+		// coordinates stay float, with one perspective division per 8-pixel span and
+		// linear steps in between.
 		const float zf = (v0->z + zx * ox + zy * oy) * 65535.f;
 		int z = (int)(std::clamp(zf, 0.f, 65535.f) * 256.f);
 		const int dz = (int)(zx * 65535.f * 256.f);
@@ -429,91 +630,207 @@ void RasterTriangle(const State &st, const SVtx &a, const SVtx &b, const SVtx &c
 		float t = v0->t + tx * ox + ty * oy;
 		u32 *crow = gQ2Color + y * gQ2Width;
 		u16 *zrow = gQ2Depth + y * gQ2Width;
-		const bool tex = st.need_tex[0] || st.need_tex[1] || st.cycle == CYCLE_COPY;
 		float ss = s, tt = t, dss = 0.f, dtt = 0.f;
-		for (int x = x_start; x < x_end;)
+		for (int x0 = x_start; x0 < x_end;)
 		{
-			const int span = std::min(8, x_end - x);
+			const int n = std::min(kSpan, x_end - x0);
+			u32 *const cdst = crow + x0;
+			u16 *const zdst = zrow + x0;
+
+			// Depth: keep the pixels that pass.
+			int m = 0;
+			if (st.ztest)
+			{
+				const int zbias = st.zbias;
+				for (int k = 0; k < n; ++k, z += dz)
+				{
+					int zi = z >> 8;
+					zi = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
+					if (zi - zbias > (int)zdst[k]) continue;
+					cx.idx[m] = (u8)k; cx.zi[m] = zi; ++m;
+				}
+			}
+			else
+			{
+				for (int k = 0; k < n; ++k, z += dz)
+				{
+					int zi = z >> 8;
+					cx.idx[k] = (u8)k; cx.zi[k] = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
+				}
+				m = n;
+			}
+
+			// Texture coordinates, for the whole run (the steps are cumulative).
 			if (tex)
 			{
-				if (st.persp)
+				for (int k = 0; k < n;)
 				{
-					// Exact coordinates at both ends of the span.
-					const float iw0 = 1.0f / w;
-					const float w1 = w + wx * span, s1 = s + sx * span, t1 = t + tx * span;
-					const float iw1 = 1.0f / w1;
-					ss = s * iw0;
-					tt = t * iw0;
-					const float inv = 1.0f / span;
-					dss = (s1 * iw1 - ss) * inv;
-					dtt = (t1 * iw1 - tt) * inv;
-					w = w1; s = s1; t = t1;
-				}
-				else
-				{
-					ss = s; tt = t; dss = sx; dtt = tx;
-					s += sx * span; t += tx * span;
+					const int span = std::min(8, n - k);
+					if (st.persp)
+					{
+						// Exact coordinates at both ends of the span.
+						const float iw0 = 1.0f / w;
+						const float w1 = w + wx * span, s1 = s + sx * span, t1 = t + tx * span;
+						const float iw1 = 1.0f / w1;
+						ss = s * iw0;
+						tt = t * iw0;
+						const float inv = 1.0f / span;
+						dss = (s1 * iw1 - ss) * inv;
+						dtt = (t1 * iw1 - tt) * inv;
+						w = w1; s = s1; t = t1;
+					}
+					else
+					{
+						ss = s; tt = t; dss = sx; dtt = tx;
+						s += sx * span; t += tx * span;
+					}
+					for (int i = 0; i < span; ++i, ++k)
+					{
+						cx.si[k] = (int)ss; cx.ti[k] = (int)tt;
+						ss += dss; tt += dtt;
+					}
 				}
 			}
-			for (int i = 0; i < span; ++i, ++x)
+
+			if (m)
 			{
-				int zi = z >> 8;
-				zi = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
-				ShadePixel(st, src, x, crow + x, zrow + x, zi, ss, tt, clamp255(r >> 16), clamp255(g >> 16),
-				           clamp255(b >> 16), clamp255(al >> 16));
-				z += dz;
-				r += dr; g += dg; b += db; al += da;
-				ss += dss; tt += dtt;
+				for (int u = 0; u < 2; ++u)
+				{
+					if (!cx.fetch[u]) continue;
+					if (tex_mode == 0) cx.point_fn[u](cx.point[u], cx, cx.tex[u], m);
+					else if (tex_mode == 1) FetchRun<1>(st.tex[u], cx, cx.tex[u], m);
+					else FetchRun<2>(st.tex[u], cx, cx.tex[u], m);
+				}
+				if (cx.shade_rgb)
+					for (int j = 0; j < m; ++j)
+					{
+						const int k = cx.idx[j];
+						cx.shade[0][j] = clamp255((r + dr * k) >> 16);
+						cx.shade[1][j] = clamp255((g + dg * k) >> 16);
+						cx.shade[2][j] = clamp255((b + db * k) >> 16);
+					}
+				if (cx.shade_a)
+					for (int j = 0; j < m; ++j) cx.shade[3][j] = clamp255((al + da * cx.idx[j]) >> 16);
+				RunOps(cx, m);
+
+				// Alpha test.
+				const u8 *list = nullptr;
+				int count = m;
+				if (alpha_ref > 0)
+				{
+					int q = 0;
+					for (int j = 0; j < m; ++j)
+						if (out_a[j] >= alpha_ref) cx.sel[q++] = (u8)j;
+					list = cx.sel;
+					count = q;
+				}
+
+				kWriteFns[st.blend + (st.zwrite ? 3 : 0) + (list ? 6 : 0)](cx, out_r, out_g, out_b, out_a, cdst, zdst, count);
 			}
+			r += dr * n; g += dg * n; b += db * n; al += da * n;
+			x0 += n;
 		}
 	}
-	++gTrianglesDrawn;
+	if (band <= 0) ++gTrianglesDrawn;   // counted once with two drawing threads
 }
 } // namespace
 
-// ---- the raster thread ---------------------------------------------------------------
+// ---- the raster threads -------------------------------------------------------------
 // With threading on, the emulation thread (CPU, display lists, T&L) only queues
-// screen-space triangles, state changes and clears; a second thread rasterises them,
-// on the X2000's second core. The queue is a single-producer, single-consumer byte
-// ring. Everything that reads or writes the frame directly first calls
-// Q2_RasterFinish(), and the textures a queued state points at are kept alive until then.
+// screen-space triangles, state changes and clears, and one or two drawing threads
+// rasterise them. With two, as Q2-ClassiCube does it, both read every command and each
+// draws its own 16-row bands (rows whose bit 4 is its number), so they seldom write the
+// same cache lines and need no locks between them; the X2000's two cores share the
+// drawing and the emulation thread between them. The queue is a byte ring with one
+// writer and a read position per drawing thread. Everything that reads or writes the
+// frame directly first calls Q2_RasterFinish(), and the textures a queued state points
+// at are kept alive until then.
 namespace
 {
 enum : u8 { CMD_WRAP = 1, CMD_STATE, CMD_TRI, CMD_CLEAR_COLOUR, CMD_CLEAR_DEPTH };
 constexpr size_t kRingSize = 1u << 20;
+constexpr int kMaxWorkers = 2;
+constexpr size_t kWakeBytes = 8u << 10;   // wake a sleeping drawing thread every this much queued work
 u8 *gRing;
-std::atomic<size_t> gRingHead{0}, gRingTail{0};   // bytes written / consumed (monotonic)
+alignas(64) std::atomic<size_t> gRingHead{0};   // bytes written (monotonic)
+struct alignas(64) WorkerSlot
+{
+	std::atomic<size_t> tail{0};       // bytes this thread has consumed
+	std::atomic<bool> sleeping{false};
+};
+WorkerSlot gSlots[kMaxWorkers];
+size_t gWokenAt;                      // gRingHead when the drawing threads were last woken
 std::mutex gRingMutex;
 std::condition_variable gRingWake, gRingDrained;
-std::atomic<bool> gWorkerSleeping{false}, gWorkerStop{false};
-std::thread gWorker;
+std::atomic<bool> gWorkerStop{false};
+std::thread gWorkers[kMaxWorkers];
+int gWorkerCount;                     // 0: draw on the emulation thread
 bool gThreaded;
 std::vector<std::shared_ptr<CNativeTexture>> gKeepAlive;
+RasterCtx gCtxWorkers[kMaxWorkers];
 
 struct TriCmd { SVtx v[3]; };
 
 inline size_t Align8(size_t n) { return (n + 7) & ~size_t(7); }
 
-void ClearColourNow(u32 c) { std::fill(gQ2Color, gQ2Color + gQ2Width * gQ2Height, c); }
-void ClearDepthNow() { std::fill(gQ2Depth, gQ2Depth + gQ2Width * gQ2Height, (u16)0xffff); }
+inline bool InBand(int y, int band) { return band < 0 || ((y >> 4) & 1) == band; }
 
-void WorkerLoop()
+void ClearColourNow(u32 c, int band)
+{
+	for (int y = 0; y < gQ2Height; ++y)
+		if (InBand(y, band)) std::fill(gQ2Color + y * gQ2Width, gQ2Color + (y + 1) * gQ2Width, c);
+}
+void ClearDepthNow(int band)
+{
+	for (int y = 0; y < gQ2Height; ++y)
+		if (InBand(y, band)) std::fill(gQ2Depth + y * gQ2Width, gQ2Depth + (y + 1) * gQ2Width, (u16)0xffff);
+}
+
+bool AllDrained()
+{
+	const size_t head = gRingHead.load();
+	for (int i = 0; i < gWorkerCount; ++i)
+		if (gSlots[i].tail.load() != head) return false;
+	return true;
+}
+
+size_t SlowestTail()
+{
+	size_t t = gSlots[0].tail.load(std::memory_order_acquire);
+	for (int i = 1; i < gWorkerCount; ++i) t = std::min(t, gSlots[i].tail.load(std::memory_order_acquire));
+	return t;
+}
+
+void WakeWorkers()
+{
+	gWokenAt = gRingHead.load(std::memory_order_relaxed);
+	for (int i = 0; i < gWorkerCount; ++i)
+		if (gSlots[i].sleeping.load())
+		{
+			std::lock_guard<std::mutex> lock(gRingMutex);
+			gRingWake.notify_all();
+			return;
+		}
+}
+
+void WorkerLoop(int id)
 {
 	State st{};
+	RasterCtx &cx = gCtxWorkers[id];
+	WorkerSlot &me = gSlots[id];
+	const int band = gWorkerCount > 1 ? id : -1;
 	for (;;)
 	{
-		size_t tail = gRingTail.load(std::memory_order_relaxed);
-		size_t head = gRingHead.load(std::memory_order_acquire);
+		const size_t tail = me.tail.load(std::memory_order_relaxed);
+		const size_t head = gRingHead.load(std::memory_order_acquire);
 		if (tail == head)
 		{
 			std::unique_lock<std::mutex> lock(gRingMutex);
+			me.sleeping.store(true);
 			gRingDrained.notify_all();
-			gWorkerSleeping.store(true);
-			gRingWake.wait(lock, [] {
-				return gWorkerStop.load() || gRingHead.load(std::memory_order_acquire) != gRingTail.load(std::memory_order_relaxed);
-			});
-			gWorkerSleeping.store(false);
-			if (gWorkerStop.load() && gRingHead.load() == gRingTail.load()) return;
+			gRingWake.wait(lock, [&] { return gWorkerStop.load() || gRingHead.load() != me.tail.load(std::memory_order_relaxed); });
+			me.sleeping.store(false);
+			if (gWorkerStop.load() && gRingHead.load() == me.tail.load()) return;
 			continue;
 		}
 		const u8 *p = gRing + (tail % kRingSize);
@@ -525,18 +842,18 @@ void WorkerLoop()
 		case CMD_TRI:
 		{
 			const TriCmd *t = reinterpret_cast<const TriCmd *>(p + 8);
-			RasterTriangle(st, t->v[0], t->v[1], t->v[2]);
+			RasterTriangle(cx, st, t->v[0], t->v[1], t->v[2], band);
 			used = Align8(8 + sizeof(TriCmd));
 			break;
 		}
-		case CMD_CLEAR_COLOUR: { u32 c; memcpy(&c, p + 4, 4); ClearColourNow(c); break; }
-		case CMD_CLEAR_DEPTH: ClearDepthNow(); break;
+		case CMD_CLEAR_COLOUR: { u32 c; memcpy(&c, p + 4, 4); ClearColourNow(c, band); break; }
+		case CMD_CLEAR_DEPTH: ClearDepthNow(band); break;
 		}
-		gRingTail.store(tail + used, std::memory_order_release);
+		me.tail.store(tail + used, std::memory_order_release);
 	}
 }
 
-// Reserves bytes in the ring, waiting for the raster thread when it is full.
+// Reserves bytes in the ring, waiting for the drawing threads when it is full.
 u8 *Reserve(size_t bytes)
 {
 	size_t head = gRingHead.load(std::memory_order_relaxed);
@@ -544,34 +861,39 @@ u8 *Reserve(size_t bytes)
 	if (offset + bytes > kRingSize)
 	{
 		// No room before the end: mark the rest as skipped and start at the beginning.
-		while (head + (kRingSize - offset) - gRingTail.load(std::memory_order_acquire) > kRingSize - 64) std::this_thread::yield();
+		while (head + (kRingSize - offset) - SlowestTail() > kRingSize - 64)
+		{
+			WakeWorkers();
+			std::this_thread::yield();
+		}
 		gRing[offset] = CMD_WRAP;
 		head += kRingSize - offset;
-		gRingHead.store(head, std::memory_order_release);
+		gRingHead.store(head);
 		offset = 0;
 	}
-	while (head + bytes - gRingTail.load(std::memory_order_acquire) > kRingSize - 64)
+	while (head + bytes - SlowestTail() > kRingSize - 64)
 	{
-		if (gWorkerSleeping.load()) { std::lock_guard<std::mutex> lock(gRingMutex); gRingWake.notify_one(); }
+		WakeWorkers();
 		std::this_thread::yield();
 	}
 	return gRing + offset;
 }
 
+// Publishes a reserved command. Sleeping drawing threads are woken once enough work has
+// queued up (a futex wake per triangle would cost the emulation thread more than the
+// triangle), and always by Q2_RasterFinish().
 void Commit(size_t bytes)
 {
-	gRingHead.store(gRingHead.load(std::memory_order_relaxed) + bytes, std::memory_order_release);
-	if (gWorkerSleeping.load())
-	{
-		std::lock_guard<std::mutex> lock(gRingMutex);
-		gRingWake.notify_one();
-	}
+	const size_t head = gRingHead.load(std::memory_order_relaxed) + bytes;
+	gRingHead.store(head);
+	if (head - gWokenAt >= kWakeBytes) WakeWorkers();
 }
 
 void SendState()
 {
 	gState.scissor = gScissor;
 	gState.flat = gFlatShade;
+	++gState.serial;
 	gStateDirty = false;
 	if (!gThreaded) return;
 	const size_t bytes = Align8(8 + sizeof(State));
@@ -587,7 +909,7 @@ void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
 	if (gStateDirty) SendState();
 	if (!gThreaded)
 	{
-		RasterTriangle(gState, a, b, c);
+		RasterTriangle(gCtxMain, gState, a, b, c, -1);
 		return;
 	}
 	const size_t bytes = Align8(8 + sizeof(TriCmd));
@@ -609,18 +931,19 @@ void Q2_MarkRasterStateDirty() { gStateDirty = true; }
 void Q2_RasterFinish()
 {
 	if (!gThreaded) return;
-	if (gRingHead.load() != gRingTail.load())
+	if (!AllDrained())
 	{
+		WakeWorkers();
 		std::unique_lock<std::mutex> lock(gRingMutex);
-		gRingWake.notify_one();
-		gRingDrained.wait(lock, [] { return gRingHead.load() == gRingTail.load(); });
+		gRingWake.notify_all();
+		gRingDrained.wait(lock, [] { return AllDrained(); });
 	}
 	gKeepAlive.clear();
 }
 
 void Q2_RasterClearColour(u32 xrgb)
 {
-	if (!gThreaded) { ClearColourNow(xrgb); return; }
+	if (!gThreaded) { ClearColourNow(xrgb, -1); return; }
 	u8 *p = Reserve(8);
 	p[0] = CMD_CLEAR_COLOUR;
 	memcpy(p + 4, &xrgb, 4);
@@ -629,33 +952,38 @@ void Q2_RasterClearColour(u32 xrgb)
 
 void Q2_RasterClearDepth()
 {
-	if (!gThreaded) { ClearDepthNow(); return; }
+	if (!gThreaded) { ClearDepthNow(-1); return; }
 	u8 *p = Reserve(8);
 	p[0] = CMD_CLEAR_DEPTH;
 	Commit(8);
 }
 
-void Q2_SetThreadedRaster(bool on)
+void Q2_SetThreadedRaster(int workers)
 {
-	if (on == gThreaded) return;
-	if (on)
-	{
-		if (!gRing) gRing = static_cast<u8 *>(aligned_alloc(64, kRingSize));
-		gRingHead = gRingTail = 0;
-		gWorkerStop = false;
-		gWorker = std::thread(WorkerLoop);
-		gThreaded = true;
-	}
-	else
+	workers = std::clamp(workers, 0, kMaxWorkers);
+	if (workers == gWorkerCount) return;
+	if (gThreaded)
 	{
 		Q2_RasterFinish();
 		{
 			std::lock_guard<std::mutex> lock(gRingMutex);
 			gWorkerStop = true;
-			gRingWake.notify_one();
+			gRingWake.notify_all();
 		}
-		gWorker.join();
+		for (int i = 0; i < gWorkerCount; ++i) gWorkers[i].join();
 		gThreaded = false;
+		gWorkerCount = 0;
+	}
+	if (workers > 0)
+	{
+		if (!gRing) gRing = static_cast<u8 *>(aligned_alloc(64, kRingSize));
+		gRingHead = 0;
+		gWokenAt = 0;
+		for (auto &slot : gSlots) { slot.tail = 0; slot.sleeping = false; }
+		gWorkerStop = false;
+		gWorkerCount = workers;
+		for (int i = 0; i < workers; ++i) gWorkers[i] = std::thread(WorkerLoop, i);
+		gThreaded = true;
 	}
 	gStateDirty = true;
 }
@@ -806,24 +1134,6 @@ void RendererQ2::PrepareRenderState(bool disable_zbuffer)
 		st.have_tex[i] = true;
 	}
 	if (st.cycle == CYCLE_COPY) st.need_tex[0] = st.have_tex[0];
-
-	// Recognise the commonest one-cycle combiners: X, or X * Y, per colour and alpha.
-	st.fast = FAST_NONE;
-	if (st.cycle == CYCLE_1CYCLE && !st.need_tex[1])
-	{
-		auto just = [](const u8 *sel, u8 x) { return sel[0] == S_ZERO && sel[1] == S_ZERO && sel[2] == S_ZERO && sel[3] == x; };
-		auto prod = [](const u8 *sel, u8 x, u8 y) {
-			return sel[1] == S_ZERO && sel[3] == S_ZERO && ((sel[0] == x && sel[2] == y) || (sel[0] == y && sel[2] == x));
-		};
-		const u8 *rgb = st.rgb[0], *alpha = st.alpha[0];
-		// In alpha slots the sources are the .a of the same S_* indices.
-		const bool rgb_shade = just(rgb, S_SHADE), rgb_tex = just(rgb, S_TEX0), rgb_mod = prod(rgb, S_TEX0, S_SHADE);
-		const bool a_shade = just(alpha, S_SHADE), a_tex = just(alpha, S_TEX0), a_mod = prod(alpha, S_TEX0, S_SHADE);
-		if (rgb_shade && a_shade) st.fast = FAST_SHADE;
-		else if (st.need_tex[0] && rgb_tex && a_tex) st.fast = FAST_TEX;
-		else if (st.need_tex[0] && rgb_mod && a_mod) st.fast = FAST_TEX_SHADE;
-		else if (st.need_tex[0] && rgb_mod && a_tex) st.fast = FAST_TEX_SHADE_ATEX;
-	}
 }
 
 static inline float Clamp01(float v) { return v < 0.f ? 0.f : v > 1.f ? 1.f : v; }

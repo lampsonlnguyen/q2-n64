@@ -6,7 +6,7 @@ The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the
 
 The archive includes no ROMs.
 
-> **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet, so speed there is unknown; turn on **Show speed** in the menu to see it. Expect slow games and graphics glitches; frame skip and half resolution help.
+> **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet; the [speed estimate](#speed) below comes from counting the MIPS instructions the player runs. Turn on **Show speed** in the menu to see the real thing. Expect graphics glitches.
 
 ## Install
 
@@ -57,7 +57,7 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 - **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
 - **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
 - **Resolution**: Full (320×240) or Half (160×120, a quarter of the pixels to draw, shown at 2×). Takes effect from the next game you start.
-- **Drawing**: Second core (default) or Same core. With the second core, the emulation thread queues triangles and a raster thread draws them on the X2000's other core, so drawing a frame overlaps the CPU emulation that follows its display list.
+- **Drawing**: Both cores (default), Second core or Same core. The emulation thread queues triangles and drawing threads draw them: with Both cores two threads each draw their own 16-row bands of every triangle (as [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube) does), sharing the X2000's two cores with the emulation; with Second core one thread draws everything. Same core draws on the emulation thread. If the Q2 ever freezes with Both cores, try Second core.
 - **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
 - **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear).
 - **Wheel**: C-left/C-right, or steering the stick.
@@ -68,11 +68,32 @@ In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGame
 
 ## Limits
 
-- Speed is unknown on the Q2 itself. The rasteriser and the 32-bit dynarec do a lot of work for a 1.2 GHz core; drawing on the second core, half resolution and frame skip are the levers.
+- A game runs at most at its own frame rate: Ocarina of Time draws 20 frames a second on a real N64, Super Mario 64 and Mario Kart 64 30. Drawing faster than the game makes frames isn't possible without changing the game.
+- Speed on the Q2 itself is estimated, not measured (see [Speed](#speed)).
 - High-level emulation: games or scenes that need low-level RSP/RDP emulation (custom microcode, frame-buffer effects) draw wrongly or not at all.
 - N64 doubles are kept as single-precision floats, as on the PSP; 64-bit multiplies keep 64 bits, not 128. The few games that depend on these may misbehave.
 - ROMs up to 32 MB load into memory; larger ones stream through an 8 MB cache and run slower.
 - Programs that draw straight into the frame buffer with the CPU (some homebrew and test ROMs) are shown from RDRAM.
+
+## Speed
+
+Estimated for Ocarina of Time's title sequence (the 3D Hyrule Field flyover), 320×240,
+every frame drawn. The player ran under `qemu-mipsel` with QEMU's instruction-counting
+plugin, which counts the MIPS instructions each thread runs; the difference between runs
+of 600 and 1500 vertical blanks gives instructions per emulated second (60 vertical blanks).
+These counts are exact for this binary; turning them into speed needs the X2000's
+instructions per clock, which isn't published, so 0.7 to 1.0 at 1.2 GHz is assumed.
+
+| Version | Emulation thread | Drawing |
+| --- | --- | --- |
+| 0.1 (one drawing thread, per-pixel combiner) | 234 M/s | 1679 M/s on one thread |
+| 0.2 (compiled combiner, both cores) | 239 M/s | 396 + 353 M/s on two threads |
+
+With 0.2 the two cores carry about 0.5 G instructions per emulated second each, roughly
+40 to 60% of their time at the assumed rate, so the game should run at full speed (its
+own 20 frames a second) with room to spare. A simulated X2000 cache (32 KB L1s, 512 KB L2)
+gave the drawing 0.2% L1 data misses, so it's limited by arithmetic, not memory.
+Under QEMU on a desktop, frames are checked against the old renderer's to the pixel.
 
 ## Building
 
@@ -88,14 +109,14 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 | `bash tools/build.sh` | Builds `dist/.n64/q2-n64` (MIPS) |
 | `bash tools/package.sh` | Packs `dist/n64.zip` |
 | `HOST=1 bash tools/build.sh` | Builds the x86-64 player and `build/host/raster-test` |
-| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending (`--bench [--threads]` times it) |
-| `build/host/hle-test` | Runs a hand-built F3DEX2 display list through Daedalus' HLE and checks the picture, at full and half resolution |
+| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending (`--bench [--threads [N]]` times it with N drawing threads) |
+| `build/host/hle-test` | Runs a hand-built F3DEX2 display list through Daedalus' HLE and checks the picture, at full and half resolution, and with one and two drawing threads |
 | `RASTER_TEST=1 bash tools/build.sh` | Also builds `build/q2/raster-test` and `build/q2/hle-test` for the Q2 or `qemu-mipsel` |
 | `make check N64_TESTS=... Q2_ROOTFS=...` | Runs [PeterLemon's CPU test ROMs](https://github.com/PeterLemon/N64) on the MIPS build under `qemu-mipsel -cpu P5600` |
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. A `v*` tag publishes `n64.zip` as a release.
 
-Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), and `--rom file` to skip the list.
+Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), `Q2N64_WORKERS=0..2` (drawing threads), `Q2N64_EXIT_AFTER=N` (quit after N vertical blanks, for profiling), and `--rom file` to skip the list.
 
 ### How the dynarec runs on the Q2
 
@@ -115,6 +136,7 @@ Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N6
 - Display, ALSA and input code after [Pocket Boy](https://github.com/SlayTheEarth/q2-boy) (`src/platform.c`), whose font masks (Liberation Sans, SIL OFL) are reused.
 - The controller feed is [Q2 Devices](https://github.com/DiamondBond/q2-devices)' `/tmp/q2-devices.pad` protocol.
 - `src/SysQ2/crt-q2.c` is Diamond Bond's Q2 start-up code (GPL-2.0-or-later), via q2-pico8.
+- Drawing in 16-row bands on both cores follows [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube)'s software renderer.
 
 ## Licence
 

@@ -7,6 +7,7 @@
 #include "SysQ2/GL.h"
 #include "SysQ2/RendererQ2.h"
 #include "SysQ2/Q2Frontend.h"
+#include "SysQ2/q2_platform.h"
 
 #include "Core/Memory.h"
 #include "Debug/DBGConsole.h"
@@ -250,5 +251,12 @@ unsigned gQ2VerticalBlanks;   // VI interrupts so far (60 a second on a real NTS
 void Q2_VerticalBlank()
 {
 	++gQ2VerticalBlanks;
+	// Q2N64_EXIT_AFTER=<VIs>: quit cleanly after that many VIs (used for profiling runs).
+	static const unsigned exit_after = [] { const char *e = getenv("Q2N64_EXIT_AFTER"); return e ? (unsigned)atoi(e) : 0u; }();
+	if (exit_after && gQ2VerticalBlanks == exit_after)
+	{
+		fprintf(stderr, "[q2-n64] exiting after %u VIs\n", exit_after);
+		q2_quitting = 1;
+	}
 	if (gPluginQ2 && gGraphicsPlugin.get() == gPluginQ2) gPluginQ2->VerticalBlank();
 }
