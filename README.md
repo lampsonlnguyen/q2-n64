@@ -59,7 +59,7 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 - **Resolution**: Full (320×240) or Half (160×120, a quarter of the pixels to draw, shown at 2×). Takes effect from the next game you start.
 - **Drawing**: Both cores (default), Second core or Same core. The emulation thread queues triangles and drawing threads draw them: with Both cores two threads each draw their own 16-row bands of every triangle (as [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube) does), sharing the X2000's two cores with the emulation; with Second core one thread draws everything. Same core draws on the emulation thread. If the Q2 ever freezes with Both cores, try Second core.
 - **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
-- **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear).
+- **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear where the game asks for it, as on a real N64). Sharp makes textures seen up close blocky; Smooth costs about 60% more drawing.
 - **Wheel**: C-left/C-right, or steering the stick.
 - **Show speed**: frames drawn per second and emulation speed (100% is a real N64) in the top corner.
 - **Quit game**: back to the game list.
@@ -116,7 +116,7 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. A `v*` tag publishes `n64.zip` as a release.
 
-Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), `Q2N64_WORKERS=0..2` (drawing threads), `Q2N64_EXIT_AFTER=N` (quit after N vertical blanks, for profiling), and `--rom file` to skip the list.
+Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), `Q2N64_WORKERS=0..2` (drawing threads), `Q2N64_EXIT_AFTER=N` (quit after N vertical blanks, for profiling; with `Q2N64_RAMDUMP=file` also writes RDRAM there, in N64 byte order), and `--rom file` to skip the list.
 
 ### How the dynarec runs on the Q2
 

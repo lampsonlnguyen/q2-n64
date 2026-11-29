@@ -107,15 +107,25 @@ enum {
 	S_COMBINED_A, S_TEX0_A, S_TEX1_A, S_PRIM_A, S_SHADE_A, S_ENV_A, S_LOD_FRAC, S_PRIM_LOD_FRAC, S_K5,
 	S_COUNT
 };
-const u8 kRGB16[16] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_COMBINED_A,
-                       S_TEX0_A, S_TEX1_A, S_PRIM_A, S_SHADE_A, S_ENV_A, S_LOD_FRAC, S_PRIM_LOD_FRAC, S_ZERO};
-u8 kRGB32[32];
-const u8 kRGB8[8] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO};
+// Combiner input encodings, per slot, as the RDP defines them (RendererGL's tables use
+// one table for A and B and the D table for alpha C, so alpha C's PRIM_LOD_FRAC read as
+// 1.0). Noise (RGB A 7), the chroma-key centre and scale (RGB B 6, C 6) and K4 (RGB B 7)
+// aren't modelled and read as zero.
+const u8 kRGB_A[16] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO,
+                       S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO};
+const u8 kRGB_B[16] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ZERO, S_ZERO,
+                       S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO};
+u8 kRGB_C[32];
+const u8 kRGB_C16[16] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ZERO, S_COMBINED_A,
+                         S_TEX0_A, S_TEX1_A, S_PRIM_A, S_SHADE_A, S_ENV_A, S_LOD_FRAC, S_PRIM_LOD_FRAC, S_K5};
+const u8 kRGB_D[8] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO};
+// Alpha A, B and D; in alpha slots each S_* stands for its .a.
+const u8 kAlpha_ABD[8] = {S_COMBINED, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO};
+const u8 kAlpha_C[8] = {S_LOD_FRAC, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_PRIM_LOD_FRAC, S_ZERO};
 struct InitTables {
 	InitTables()
 	{
-		for (int i = 0; i < 32; ++i) kRGB32[i] = i < 15 ? kRGB16[i] : S_ZERO;
-		kRGB32[15] = S_K5;
+		for (int i = 0; i < 32; ++i) kRGB_C[i] = i < 16 ? kRGB_C16[i] : S_ZERO;
 	}
 } gInitTables;
 
@@ -271,11 +281,12 @@ struct PointSetup
 	int mir_s, mir_t;             // mirror bit
 	int msk_s, msk_t;             // mask & (corrected size - 1)
 	int stride, stride_shift;
+	int max_u, max_v;             // last texel inside a clamped tile (bilinear)
 };
 
 struct RasterCtx;
 using PointFn = void (*)(const PointSetup &, const RasterCtx &, int (*)[kSpan], int);
-PointFn SetupPoint(const TexUnit &t, PointSetup &p);
+PointFn SetupPoint(const TexUnit &t, PointSetup &p, bool bilinear);
 
 struct RasterCtx
 {
@@ -356,7 +367,7 @@ void Compile(RasterCtx &cx, const State &st)
 			}
 	for (int ch = 0; ch < 4; ++ch) { src[S_SHADE][ch] = cx.shade[ch]; src[S_SHADE_A][ch] = cx.shade[3]; }
 	for (int u = 0; u < 2; ++u)
-		cx.point_fn[u] = cx.fetch[u] && !cx.copy && !st.bilerp ? SetupPoint(st.tex[u], cx.point[u]) : nullptr;
+		cx.point_fn[u] = cx.fetch[u] && !cx.copy ? SetupPoint(st.tex[u], cx.point[u], st.bilerp) : nullptr;
 
 	if (st.cycle == CYCLE_FILL)
 		for (int ch = 0; ch < 4; ++ch) cx.out[ch] = cx.shade[ch];
@@ -521,11 +532,52 @@ void FetchPointRun(const PointSetup &ps, const RasterCtx &cx, int (*planes)[kSpa
 	}
 }
 
+// Bilinear sampling, specialised the same way. Same result as FetchBilinear.
+template <bool CS, bool CT, bool MS, bool MT, bool P2>
+void FetchBilinearRun(const PointSetup &ps, const RasterCtx &cx, int (*planes)[kSpan], int m)
+{
+	const PointSetup p = ps;
+	int *__restrict p0 = planes[0], *__restrict p1 = planes[1], *__restrict p2 = planes[2], *__restrict p3 = planes[3];
+	const u8 *__restrict idx = cx.idx;
+	const int *__restrict si = cx.si, *__restrict ti = cx.ti;
+	for (int j = 0; j < m; ++j)
+	{
+		const int k = idx[j];
+		int s = (si[k] << p.ls_s) >> p.rs_s, t = (ti[k] << p.ls_t) >> p.rs_t;
+		if (CS) s = s < p.lo_s ? p.lo_s : s > p.hi_s ? p.hi_s : s;
+		if (CT) t = t < p.lo_t ? p.lo_t : t > p.hi_t ? p.hi_t : t;
+		// Sample at texel centres: offset by half a texel (16 in 10.5).
+		const int rs = s - p.base_s - 16, rt = t - p.base_t - 16;
+		const int fs = rs & 31, ft = rt & 31;
+		int u0 = rs >> 5, v0 = rt >> 5, u1 = u0 + 1, v1 = v0 + 1;
+		if (CS)
+		{
+			u0 = u0 < 0 ? 0 : u0 > p.max_u ? p.max_u : u0;
+			u1 = u1 < 0 ? 0 : u1 > p.max_u ? p.max_u : u1;
+		}
+		if (CT)
+		{
+			v0 = v0 < 0 ? 0 : v0 > p.max_v ? p.max_v : v0;
+			v1 = v1 < 0 ? 0 : v1 > p.max_v ? p.max_v : v1;
+		}
+		if (MS) { if (u0 & p.mir_s) u0 = ~u0; if (u1 & p.mir_s) u1 = ~u1; }
+		if (MT) { if (v0 & p.mir_t) v0 = ~v0; if (v1 & p.mir_t) v1 = ~v1; }
+		u0 &= p.msk_s; u1 &= p.msk_s; v0 &= p.msk_t; v1 &= p.msk_t;
+		const u32 *r0 = p.texels + (P2 ? v0 << p.stride_shift : v0 * p.stride);
+		const u32 *r1 = p.texels + (P2 ? v1 << p.stride_shift : v1 * p.stride);
+		const u32 c = Lerp(Lerp(r0[u0], r0[u1], fs), Lerp(r1[u0], r1[u1], fs), ft);
+		p0[j] = c & 0xff; p1[j] = (c >> 8) & 0xff; p2[j] = (c >> 16) & 0xff; p3[j] = c >> 24;
+	}
+}
+
 template <int I> constexpr PointFn PointFnAt = FetchPointRun<(I & 1) != 0, (I & 2) != 0, (I & 4) != 0, (I & 8) != 0, (I & 16) != 0>;
 template <int... I> constexpr std::array<PointFn, sizeof...(I)> MakePointFns(std::integer_sequence<int, I...>) { return {PointFnAt<I>...}; }
 constexpr auto kPointFns = MakePointFns(std::make_integer_sequence<int, 32>{});
+template <int I> constexpr PointFn BilinearFnAt = FetchBilinearRun<(I & 1) != 0, (I & 2) != 0, (I & 4) != 0, (I & 8) != 0, (I & 16) != 0>;
+template <int... I> constexpr std::array<PointFn, sizeof...(I)> MakeBilinearFns(std::integer_sequence<int, I...>) { return {BilinearFnAt<I>...}; }
+constexpr auto kBilinearFns = MakeBilinearFns(std::make_integer_sequence<int, 32>{});
 
-PointFn SetupPoint(const TexUnit &t, PointSetup &p)
+PointFn SetupPoint(const TexUnit &t, PointSetup &p, bool bilinear)
 {
 	p.texels = t.texels;
 	p.ls_s = t.shift_s < 0 ? -t.shift_s : 0; p.rs_s = t.shift_s > 0 ? t.shift_s : 0;
@@ -537,7 +589,9 @@ PointFn SetupPoint(const TexUnit &t, PointSetup &p)
 	p.stride = t.stride;
 	const bool pow2 = t.stride > 0 && (t.stride & (t.stride - 1)) == 0;
 	p.stride_shift = pow2 ? __builtin_ctz(t.stride) : 0;
-	return kPointFns[(t.clamp_s ? 1 : 0) | (t.clamp_t ? 2 : 0) | (t.mirror_s ? 4 : 0) | (t.mirror_t ? 8 : 0) | (pow2 ? 16 : 0)];
+	p.max_u = (t.br_s - t.tl_s) >> 2;
+	p.max_v = (t.br_t - t.tl_t) >> 2;
+	return (bilinear ? kBilinearFns : kPointFns)[(t.clamp_s ? 1 : 0) | (t.clamp_t ? 2 : 0) | (t.mirror_s ? 4 : 0) | (t.mirror_t ? 8 : 0) | (pow2 ? 16 : 0)];
 }
 
 RasterCtx gCtxMain;
@@ -697,8 +751,7 @@ void RasterTriangle(RasterCtx &cx, const State &st, const SVtx &a, const SVtx &b
 				for (int u = 0; u < 2; ++u)
 				{
 					if (!cx.fetch[u]) continue;
-					if (tex_mode == 0) cx.point_fn[u](cx.point[u], cx, cx.tex[u], m);
-					else if (tex_mode == 1) FetchRun<1>(st.tex[u], cx, cx.tex[u], m);
+					if (tex_mode < 2) cx.point_fn[u](cx.point[u], cx, cx.tex[u], m);
 					else FetchRun<2>(st.tex[u], cx, cx.tex[u], m);
 				}
 				if (cx.shade_rgb)
@@ -1050,22 +1103,22 @@ void RendererQ2::PrepareRenderState(bool disable_zbuffer)
 
 	// Combiner (RendererGL's SprintShader).
 	u32 mux0 = (u32)(mMux >> 32), mux1 = (u32)mMux;
-	st.rgb[0][0] = kRGB16[(mux0 >> 20) & 0x0F];
-	st.rgb[0][1] = kRGB16[(mux1 >> 28) & 0x0F];
-	st.rgb[0][2] = kRGB32[(mux0 >> 15) & 0x1F];
-	st.rgb[0][3] = kRGB8[(mux1 >> 15) & 0x07];
-	st.alpha[0][0] = kRGB8[(mux0 >> 12) & 0x07];
-	st.alpha[0][1] = kRGB8[(mux1 >> 12) & 0x07];
-	st.alpha[0][2] = kRGB8[(mux0 >> 9) & 0x07];
-	st.alpha[0][3] = kRGB8[(mux1 >> 9) & 0x07];
-	st.rgb[1][0] = kRGB16[(mux0 >> 5) & 0x0F];
-	st.rgb[1][1] = kRGB16[(mux1 >> 24) & 0x0F];
-	st.rgb[1][2] = kRGB32[mux0 & 0x1F];
-	st.rgb[1][3] = kRGB8[(mux1 >> 6) & 0x07];
-	st.alpha[1][0] = kRGB8[(mux1 >> 21) & 0x07];
-	st.alpha[1][1] = kRGB8[(mux1 >> 3) & 0x07];
-	st.alpha[1][2] = kRGB8[(mux1 >> 18) & 0x07];
-	st.alpha[1][3] = kRGB8[mux1 & 0x07];
+	st.rgb[0][0] = kRGB_A[(mux0 >> 20) & 0x0F];
+	st.rgb[0][1] = kRGB_B[(mux1 >> 28) & 0x0F];
+	st.rgb[0][2] = kRGB_C[(mux0 >> 15) & 0x1F];
+	st.rgb[0][3] = kRGB_D[(mux1 >> 15) & 0x07];
+	st.alpha[0][0] = kAlpha_ABD[(mux0 >> 12) & 0x07];
+	st.alpha[0][1] = kAlpha_ABD[(mux1 >> 12) & 0x07];
+	st.alpha[0][2] = kAlpha_C[(mux0 >> 9) & 0x07];
+	st.alpha[0][3] = kAlpha_ABD[(mux1 >> 9) & 0x07];
+	st.rgb[1][0] = kRGB_A[(mux0 >> 5) & 0x0F];
+	st.rgb[1][1] = kRGB_B[(mux1 >> 24) & 0x0F];
+	st.rgb[1][2] = kRGB_C[mux0 & 0x1F];
+	st.rgb[1][3] = kRGB_D[(mux1 >> 6) & 0x07];
+	st.alpha[1][0] = kAlpha_ABD[(mux1 >> 21) & 0x07];
+	st.alpha[1][1] = kAlpha_ABD[(mux1 >> 3) & 0x07];
+	st.alpha[1][2] = kAlpha_C[(mux1 >> 18) & 0x07];
+	st.alpha[1][3] = kAlpha_ABD[mux1 & 0x07];
 
 	st.need_tex[0] = st.need_tex[1] = false;
 	if (st.cycle == CYCLE_1CYCLE || st.cycle == CYCLE_2CYCLE)

@@ -256,6 +256,20 @@ void Q2_VerticalBlank()
 	if (exit_after && gQ2VerticalBlanks == exit_after)
 	{
 		fprintf(stderr, "[q2-n64] exiting after %u VIs\n", exit_after);
+		if (const char *path = getenv("Q2N64_RAMDUMP"))
+		{
+			// Debug aid: RDRAM in N64 byte order.
+			if (FILE *f = fopen(path, "wb"))
+			{
+				for (u32 i = 0; i < gRamSize; i += 4)
+				{
+					const u32 w = *(const u32 *)(g_pu8RamBase + i);
+					const u8 be[4] = {(u8)(w >> 24), (u8)(w >> 16), (u8)(w >> 8), (u8)w};
+					fwrite(be, 1, 4, f);
+				}
+				fclose(f);
+			}
+		}
 		q2_quitting = 1;
 	}
 	if (gPluginQ2 && gGraphicsPlugin.get() == gPluginQ2) gPluginQ2->VerticalBlank();

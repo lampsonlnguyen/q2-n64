@@ -44,7 +44,8 @@ u64 MakeMux(u32 a, u32 b, u32 c, u32 d, u32 aa, u32 ab, u32 ac, u32 ad)
 	return (u64)mux0 << 32 | mux1;
 }
 // Selector numbers: RGB a/b (16): 1 tex0, 3 prim, 4 shade, 15 zero; c (32): 1 tex0, 4 shade, 31 zero;
-// d (8): 1 tex0, 3 prim, 4 shade, 7 zero. Alpha (8): 1 tex0, 3 prim, 4 shade, 6 one, 7 zero.
+// d (8): 1 tex0, 3 prim, 4 shade, 7 zero. Alpha a/b/d (8): 1 tex0, 3 prim, 4 shade, 6 one, 7 zero;
+// alpha c (8): 0 LOD fraction, 1 tex0, 3 prim, 4 shade, 6 primitive LOD fraction, 7 zero.
 const u64 kMuxShade = MakeMux(15, 15, 31, 4, 7, 7, 7, 4);
 const u64 kMuxTexShade = MakeMux(1, 15, 4, 7, 1, 7, 4, 7);
 const u64 kMuxPrim = MakeMux(15, 15, 31, 3, 7, 7, 7, 3);
@@ -166,6 +167,19 @@ int main(int argc, char **argv)
 	r.Tri(tri);
 	u32 half = Px(10, 10);
 	Expect(R(half) > 110 && R(half) < 145, "half alpha blends halfway to black");
+
+	// 7. Alpha C has its own encoding: 6 is PRIM_LOD_FRAC (not 1.0, as in the D slot).
+	// Alpha = 1 * prim LOD fraction (a quarter), white over black.
+	r.Mode(CYCLE_FILL, 0);
+	r.FillRect(glm::vec2(0, 0), glm::vec2(320, 240), 0xff000000);
+	r.Mode(CYCLE_1CYCLE, MakeMux(15, 15, 31, 3, 6, 7, 6, 7));
+	gRDPOtherMode.force_bl = 1;
+	gRDPOtherMode.blender = 0x0040;
+	r.SetPrimitiveColour(c32(255, 255, 255, 255));
+	r.SetPrimitiveLODFraction(0.25f);
+	r.Tri(tri);
+	const u32 quarter = Px(10, 10);
+	Expect(R(quarter) > 50 && R(quarter) < 80, "alpha C 6 is the primitive LOD fraction");
 
 	if (argc > 1 && !strcmp(argv[1], "--bench"))
 	{
