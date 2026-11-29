@@ -117,9 +117,12 @@ struct TexUnit
 	int tl_s, tl_t, br_s, br_t;   // 10.2 fixed point
 };
 
+enum { FAST_NONE, FAST_SHADE, FAST_TEX, FAST_TEX_SHADE, FAST_TEX_SHADE_ATEX };
+
 struct State
 {
 	int cycle;
+	int fast;          // a FAST_* shortcut for the combiner, or FAST_NONE
 	u8 rgb[2][4];      // a, b, c, d source indices per cycle
 	u8 alpha[2][4];
 	int blend;
@@ -233,6 +236,30 @@ inline void ShadePixel(const State &st, int (&src)[S_COUNT][4], int x, u32 *cdst
 	{
 		if (!st.have_tex[0]) return;
 		Unpack(FetchCopy(st.tex[0], (int)s, (int)t), out);
+	}
+	else if (st.fast != FAST_NONE)
+	{
+		// Common one-cycle combiners, without the general source table.
+		int tc[4] = {255, 255, 255, 255};
+		if (st.fast != FAST_SHADE)
+			Unpack(st.bilerp ? FetchBilinear(st.tex[0], (int)s, (int)t) : FetchPoint(st.tex[0], (int)s, (int)t), tc);
+		switch (st.fast)
+		{
+		case FAST_SHADE: out[0] = r; out[1] = g; out[2] = b; out[3] = a; break;
+		case FAST_TEX: out[0] = tc[0]; out[1] = tc[1]; out[2] = tc[2]; out[3] = tc[3]; break;
+		case FAST_TEX_SHADE:
+			out[0] = (tc[0] * (r + (r >> 7))) >> 8;
+			out[1] = (tc[1] * (g + (g >> 7))) >> 8;
+			out[2] = (tc[2] * (b + (b >> 7))) >> 8;
+			out[3] = (tc[3] * (a + (a >> 7))) >> 8;
+			break;
+		case FAST_TEX_SHADE_ATEX:
+			out[0] = (tc[0] * (r + (r >> 7))) >> 8;
+			out[1] = (tc[1] * (g + (g >> 7))) >> 8;
+			out[2] = (tc[2] * (b + (b >> 7))) >> 8;
+			out[3] = tc[3];
+			break;
+		}
 	}
 	else
 	{
@@ -374,29 +401,57 @@ void DrawTriangle(const SVtx &a, const SVtx &b, const SVtx &c)
 		if (x_start >= x_end) continue;
 
 		const float ox = x_start + 0.5f - v0->x, oy = py - v0->y;
-		float z = v0->z + zx * ox + zy * oy;
+		// Depth and colour step in fixed point (8 and 16 fraction bits), which saves the
+		// float-to-int conversions per pixel; texture coordinates stay float, with one
+		// perspective division per 8-pixel span and linear steps in between.
+		const float zf = (v0->z + zx * ox + zy * oy) * 65535.f;
+		int z = (int)(std::clamp(zf, 0.f, 65535.f) * 256.f);
+		const int dz = (int)(zx * 65535.f * 256.f);
+		auto fx16 = [](float v) { return (int)(v * 65536.f); };
+		int r = fx16(r0 + rx * ox + ry * oy), g = fx16(g0 + gx * ox + gy * oy);
+		int b = fx16(b0 + bx * ox + by * oy), al = fx16(a0 + ax * ox + ay * oy);
+		const int dr = fx16(rx), dg = fx16(gx), db = fx16(bx), da = fx16(ax);
 		float w = v0->w + wx * ox + wy * oy;
 		float s = v0->s + sx * ox + sy * oy;
 		float t = v0->t + tx * ox + ty * oy;
-		float r = r0 + rx * ox + ry * oy, g = g0 + gx * ox + gy * oy;
-		float b = b0 + bx * ox + by * oy, al = a0 + ax * ox + ay * oy;
 		u32 *crow = gQ2Color + y * gQ2Width;
 		u16 *zrow = gQ2Depth + y * gQ2Width;
-		for (int x = x_start; x < x_end; ++x)
+		const bool tex = st.need_tex[0] || st.need_tex[1] || st.cycle == CYCLE_COPY;
+		float ss = s, tt = t, dss = 0.f, dtt = 0.f;
+		for (int x = x_start; x < x_end;)
 		{
-			int zi = (int)(z * 65535.f);
-			zi = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
-			float ss = s, tt = t;
-			if (st.persp)
+			const int span = std::min(8, x_end - x);
+			if (tex)
 			{
-				const float iw = 1.0f / w;
-				ss *= iw;
-				tt *= iw;
+				if (st.persp)
+				{
+					// Exact coordinates at both ends of the span.
+					const float iw0 = 1.0f / w;
+					const float w1 = w + wx * span, s1 = s + sx * span, t1 = t + tx * span;
+					const float iw1 = 1.0f / w1;
+					ss = s * iw0;
+					tt = t * iw0;
+					const float inv = 1.0f / span;
+					dss = (s1 * iw1 - ss) * inv;
+					dtt = (t1 * iw1 - tt) * inv;
+					w = w1; s = s1; t = t1;
+				}
+				else
+				{
+					ss = s; tt = t; dss = sx; dtt = tx;
+					s += sx * span; t += tx * span;
+				}
 			}
-			ShadePixel(st, src, x, crow + x, zrow + x, zi, ss, tt, clamp255((int)r), clamp255((int)g),
-			           clamp255((int)b), clamp255((int)al));
-			z += zx; w += wx; s += sx; t += tx;
-			r += rx; g += gx; b += bx; al += ax;
+			for (int i = 0; i < span; ++i, ++x)
+			{
+				int zi = z >> 8;
+				zi = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
+				ShadePixel(st, src, x, crow + x, zrow + x, zi, ss, tt, clamp255(r >> 16), clamp255(g >> 16),
+				           clamp255(b >> 16), clamp255(al >> 16));
+				z += dz;
+				r += dr; g += dg; b += db; al += da;
+				ss += dss; tt += dtt;
+			}
 		}
 	}
 	++gTrianglesDrawn;
@@ -547,6 +602,24 @@ void RendererQ2::PrepareRenderState(bool disable_zbuffer)
 		st.have_tex[i] = true;
 	}
 	if (st.cycle == CYCLE_COPY) st.need_tex[0] = st.have_tex[0];
+
+	// Recognise the commonest one-cycle combiners: X, or X * Y, per colour and alpha.
+	st.fast = FAST_NONE;
+	if (st.cycle == CYCLE_1CYCLE && !st.need_tex[1])
+	{
+		auto just = [](const u8 *sel, u8 x) { return sel[0] == S_ZERO && sel[1] == S_ZERO && sel[2] == S_ZERO && sel[3] == x; };
+		auto prod = [](const u8 *sel, u8 x, u8 y) {
+			return sel[1] == S_ZERO && sel[3] == S_ZERO && ((sel[0] == x && sel[2] == y) || (sel[0] == y && sel[2] == x));
+		};
+		const u8 *rgb = st.rgb[0], *alpha = st.alpha[0];
+		// In alpha slots the sources are the .a of the same S_* indices.
+		const bool rgb_shade = just(rgb, S_SHADE), rgb_tex = just(rgb, S_TEX0), rgb_mod = prod(rgb, S_TEX0, S_SHADE);
+		const bool a_shade = just(alpha, S_SHADE), a_tex = just(alpha, S_TEX0), a_mod = prod(alpha, S_TEX0, S_SHADE);
+		if (rgb_shade && a_shade) st.fast = FAST_SHADE;
+		else if (st.need_tex[0] && rgb_tex && a_tex) st.fast = FAST_TEX;
+		else if (st.need_tex[0] && rgb_mod && a_mod) st.fast = FAST_TEX_SHADE;
+		else if (st.need_tex[0] && rgb_mod && a_tex) st.fast = FAST_TEX_SHADE_ATEX;
+	}
 }
 
 static inline float Clamp01(float v) { return v < 0.f ? 0.f : v > 1.f ? 1.f : v; }

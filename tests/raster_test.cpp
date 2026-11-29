@@ -6,6 +6,7 @@
 #include "Base/Types.h"
 #include "SysQ2/RendererQ2.h"
 #include "SysQ2/GL.h"
+#include "SysQ2/q2_platform.h"
 
 #include "Graphics/NativeTexture.h"
 #include "HLEGraphics/RDPStateManager.h"
@@ -166,6 +167,27 @@ int main(int argc, char **argv)
 	u32 half = Px(10, 10);
 	Expect(R(half) > 110 && R(half) < 145, "half alpha blends halfway to black");
 
+	if (argc > 1 && !strcmp(argv[1], "--bench"))
+	{
+		// Throughput: textured, Gouraud, depth-tested, perspective triangles.
+		ScePspFMatrix4 persp = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.5f, 0, 0, 0, 1.5f}};
+		sceGuSetMatrix(GU_PROJECTION, &persp);
+		r.Mode(CYCLE_1CYCLE, kMuxTexShade);
+		gRDPOtherMode.z_cmp = 1;
+		gRDPOtherMode.z_upd = 1;
+		DaedalusVtx bt[3] = {V(-1.2f, 1.2f, -0.5f, 0xff80c0ff, 0, 0), V(1.2f, 1.2f, 0.5f, 0xffffffff, 64, 0),
+		                     V(-1.2f, -1.2f, 0.5f, 0xff4080ff, 0, 48)};
+		const int n = 400;
+		const uint64_t t0 = q2_clock_ns();
+		for (int i = 0; i < n; ++i)
+		{
+			if ((i & 7) == 0) std::fill(gQ2Depth, gQ2Depth + 320 * 240, (u16)0xffff);
+			r.Tri(bt, true);
+		}
+		const double ms = (q2_clock_ns() - t0) / 1e6;
+		printf("%d half-screen triangles: %.1f ms, %.1f Mpixel/s\n", n, ms, n * 320.0 * 240 / 2 / (ms * 1000));
+		return 0;
+	}
 	if (argc > 1)
 	{
 		FILE *f = fopen(argv[1], "wb");

@@ -110,5 +110,17 @@ else
         -o "$binary" "${objs[@]}" "$libcxx/lib/libc++.a" "$libcxx/lib/libc++abi.a" \
         -lpthread -lm -ldl -lc -lgcc_s -latomic -lz -lasound "$sysroot/lib/ld-linux-mipsn8.so.1" \
         2> >(grep -v "linking abicalls code with non-abicalls" >&2) || { rm -f "$binary"; echo "Link failed" >&2; exit 1; }
+    if [ -n "${RASTER_TEST:-}" ]; then
+        # The rasteriser test for the Q2 (or qemu-mipsel): every object but the front end.
+        test_objs=()
+        for o in "${objs[@]}"; do case "$o" in *Q2Frontend*) ;; *) test_objs+=("$o") ;; esac; done
+        "${cxx[@]}" "${defs[@]}" "${inc[@]}" -w -c tests/raster_test.cpp -o "$out/obj/raster_test.o"
+        ld.lld -m elf32ltsmip -e __start --dynamic-linker /lib/ld-linux-mipsn8.so.1 --image-base=0x400000 \
+            -z noexecstack --hash-style=sysv --eh-frame-hdr --gc-sections --build-id=none -L"$sysroot/lib" \
+            -o "$out/raster-test" "${test_objs[@]}" "$out/obj/raster_test.o" "$libcxx/lib/libc++.a" "$libcxx/lib/libc++abi.a" \
+            -lpthread -lm -ldl -lc -lgcc_s -latomic -lz -lasound "$sysroot/lib/ld-linux-mipsn8.so.1" \
+            2> >(grep -v "linking abicalls code with non-abicalls" >&2)
+        echo "Built $out/raster-test"
+    fi
 fi
 echo "Built $binary"

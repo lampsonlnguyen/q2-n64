@@ -85,7 +85,8 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 | `bash tools/build.sh` | Builds `dist/.n64/q2-n64` (MIPS) |
 | `bash tools/package.sh` | Packs `dist/n64.zip` |
 | `HOST=1 bash tools/build.sh` | Builds the x86-64 player and `build/host/raster-test` |
-| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending |
+| `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending (`--bench` times it) |
+| `RASTER_TEST=1 bash tools/build.sh` | Also builds `build/q2/raster-test` for the Q2 or `qemu-mipsel` |
 | `make check N64_TESTS=... Q2_ROOTFS=...` | Runs [PeterLemon's CPU test ROMs](https://github.com/PeterLemon/N64) on the MIPS build under `qemu-mipsel -cpu P5600` |
 
 Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, and `--rom file` to skip the list.
