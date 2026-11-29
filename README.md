@@ -6,7 +6,7 @@ The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the
 
 The archive includes no ROMs.
 
-> **Status: early.** On MIPS under QEMU, the CPU core and dynarec pass the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list (matrices, viewport, Gouraud and textured triangles, TMEM loads) draws correctly through Daedalus' HLE and the rasteriser. Commercial games have not been run on a physical Q2 yet, so speed and compatibility there are unknown. Expect slow games and graphics glitches; frame skip and half resolution help.
+> **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet, so speed there is unknown; turn on **Show speed** in the menu to see it. Expect slow games and graphics glitches; frame skip and half resolution help.
 
 ## Install
 
@@ -61,6 +61,7 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 - **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
 - **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear).
 - **Wheel**: C-left/C-right, or steering the stick.
+- **Show speed**: frames drawn per second and emulation speed (100% is a real N64) in the top corner.
 - **Quit game**: back to the game list.
 
 In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGames`.
@@ -106,6 +107,7 @@ Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N6
 - The program is o32 PIC: every call from generated code and the stubs loads the callee's address into `t9`, and `t9` is no longer a cached register.
 - Text is read-only, so `_ReturnFromDynaRecIfStuffToDo` tests the flag instead of being patched in place.
 - The stubs reserve the o32 argument area below their saved registers.
+- clang-built C code uses `$at` as a scratch register, which the PSP's GCC never did, so `$at` no longer caches N64 registers, and the `CACHE` instruction's call into C drops cached temporaries afterwards. (Before this, Ocarina of Time hung in `osInvalICache` once the OS-function cache file existed.)
 
 ## Credits
 

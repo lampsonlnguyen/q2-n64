@@ -64,6 +64,7 @@ struct Settings
 	int wheel = 0;       // 0: wheel turns C-left/C-right, 1: wheel steers the stick
 	int resolution = 0;  // 0: 320x240, 1: 160x120 (a quarter of the pixels to draw)
 	int threads = 1;     // 1: draw on the second core
+	int show_speed = 0;  // 1: frames drawn per second and emulation speed in a corner
 	std::string last_rom;
 } gSettings;
 
@@ -84,6 +85,7 @@ void LoadSettings()
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
 		else if (k == "resolution") gSettings.resolution = std::clamp(n, 0, 1);
 		else if (k == "threads") gSettings.threads = std::clamp(n, 0, 1);
+		else if (k == "speed") gSettings.show_speed = std::clamp(n, 0, 1);
 		else if (k == "last") gSettings.last_rom = v;
 	}
 }
@@ -92,7 +94,7 @@ void SaveSettings()
 {
 	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
 	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
-	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\nthreads=" << gSettings.threads << "\nlast=" << gSettings.last_rom << "\n";
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\nthreads=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nlast=" << gSettings.last_rom << "\n";
 }
 
 void ApplySettings()
@@ -599,7 +601,7 @@ const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
 bool RunGameMenu()
 {
 	q2_audio_reset();
-	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_QUIT, R_COUNT };
+	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_SHOWSPEED, R_QUIT, R_COUNT };
 	int selected = 0, scroll = 0;
 	std::vector<u32> frozen(gCanvas, gCanvas + kW * kH);
 	std::string status;
@@ -625,6 +627,7 @@ bool RunGameMenu()
 		rows[R_SCREEN] = {"Screen", gSettings.screen ? "Large" : "Original"};
 		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
 		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
+		rows[R_SHOWSPEED] = {"Show speed", gSettings.show_speed ? "On" : "Off"};
 		rows[R_QUIT] = {"Quit game", ""};
 
 		memcpy(gCanvas, frozen.data(), frozen.size() * sizeof(u32));
@@ -656,6 +659,7 @@ bool RunGameMenu()
 		case R_SCREEN: gSettings.screen ^= 1; break;
 		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
 		case R_WHEEL: gSettings.wheel ^= 1; break;
+		case R_SHOWSPEED: gSettings.show_speed ^= 1; break;
 		case R_QUIT: return false;
 		}
 		SaveSettings();
@@ -802,6 +806,8 @@ void InstallDataFiles()
 } // namespace
 
 // ---- Daedalus hooks ------------------------------------------------------------------
+extern unsigned gQ2VerticalBlanks;
+
 void Q2_ShowFrame(const u32 *pixels, int w, int h)
 {
 	gCanvas = q2_canvas();
@@ -810,6 +816,28 @@ void Q2_ShowFrame(const u32 *pixels, int w, int h)
 	gLastFrameH = h;
 	ComposeGame(pixels, w, h);
 	DrawTouchOverlay(gLastHeld);
+
+	// Once a second: frames drawn, and VI interrupts as a share of the N64's 60 (or 50).
+	static uint64_t since;
+	static unsigned frames_at, vis_at;
+	static char speed[48];
+	const uint64_t now = NowMs();
+	if (!since) { since = now; frames_at = gFramesShown; vis_at = gQ2VerticalBlanks; }
+	if (now - since >= 1000)
+	{
+		const double secs = (now - since) / 1000.0;
+		const double fps = (gFramesShown - frames_at) / secs, vis = (gQ2VerticalBlanks - vis_at) / secs;
+		const double full = g_ROM.TvType == OS_TV_PAL ? 50.0 : 60.0;
+		snprintf(speed, sizeof speed, "%.0f fps  %.0f%%", fps, 100.0 * vis / full);
+		if (getenv("Q2N64_DEBUG")) fprintf(stderr, "[q2-n64] %s\n", speed);
+		since = now; frames_at = gFramesShown; vis_at = gQ2VerticalBlanks;
+	}
+	if (gSettings.show_speed && speed[0])
+	{
+		const int tw = TextWidth(speed, 16);
+		FillRound(kW - tw - 14, 2, tw + 12, 20, 6, 0x000000, 150);
+		Text(kW - tw - 8, 3, speed, kText);
+	}
 	q2_present();
 }
 

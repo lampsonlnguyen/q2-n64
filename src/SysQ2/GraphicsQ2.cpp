@@ -245,7 +245,10 @@ std::unique_ptr<CGraphicsPlugin> CreateGraphicsPlugin()
 	return plugin;
 }
 
+unsigned gQ2VerticalBlanks;   // VI interrupts so far (60 a second on a real NTSC N64)
+
 void Q2_VerticalBlank()
 {
+	++gQ2VerticalBlanks;
 	if (gPluginQ2 && gGraphicsPlugin.get() == gPluginQ2) gPluginQ2->VerticalBlank();
 }

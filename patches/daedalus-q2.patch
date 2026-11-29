@@ -106,7 +106,7 @@ index 84d68f6..d572d1b 100644
  		}
  		mBufferPtr = 0;
 diff --git a/Source/DynaRec/mips/CodeGeneratorPSP.cpp b/Source/DynaRec/mips/CodeGeneratorPSP.cpp
-index 08ebe67..9b7b56e 100644
+index 08ebe67..6dd8517 100644
 --- a/Source/DynaRec/mips/CodeGeneratorPSP.cpp
 +++ b/Source/DynaRec/mips/CodeGeneratorPSP.cpp
 @@ -158,6 +158,12 @@ PspOpCode		gReplacementOps[2];
@@ -146,7 +146,18 @@ index 08ebe67..9b7b56e 100644
  
  const EPspReg	gRegistersToUseForCaching[] =
  {
-@@ -253,18 +269,22 @@ const EPspReg	gRegistersToUseForCaching[] =
+@@ -243,7 +259,9 @@ const EPspReg	gRegistersToUseForCaching[] =
+ //	PspReg_A1,		// Used as calculation temp
+ //	PspReg_A2,		// Used as calculation temp
+ //	PspReg_A3,		// Used as calculation temp
+-	PspReg_AT,
++#ifndef DAEDALUS_Q2
++	PspReg_AT,		// Q2: clang-built C code uses $at freely (PSP GCC never did), so it can't survive calls
++#endif
+ 	PspReg_T0,
+ 	PspReg_T1,
+ 	PspReg_T2,
+@@ -253,18 +271,22 @@ const EPspReg	gRegistersToUseForCaching[] =
  	PspReg_T6,
  	PspReg_T7,
  	PspReg_T8,
@@ -172,7 +183,7 @@ index 08ebe67..9b7b56e 100644
  //	PspReg_GP,		//This needs saving to work?
  };
  }
-@@ -1984,13 +2004,13 @@ void	CCodeGeneratorPSP::GenerateLoad( u32 current_pc,
+@@ -1984,13 +2006,13 @@ void	CCodeGeneratorPSP::GenerateLoad( u32 current_pc,
  			//Re use old base register if consegutive accesses from same base register //Corn
  			if( n64_base == mPreviousLoadBase )
  			{
@@ -189,7 +200,7 @@ index 08ebe67..9b7b56e 100644
  				mPreviousLoadBase = n64_base;
  				return;
  			}
-@@ -2276,13 +2296,13 @@ void	CCodeGeneratorPSP::GenerateStore( u32 current_pc,
+@@ -2276,13 +2298,13 @@ void	CCodeGeneratorPSP::GenerateStore( u32 current_pc,
  		//Re use old base register if consegutive accesses from same base register //Corn
  		if( n64_base == mPreviousStoreBase )
  		{
@@ -206,8 +217,18 @@ index 08ebe67..9b7b56e 100644
  			mPreviousStoreBase = n64_base;
  			return;
  		}
+@@ -2385,6 +2407,9 @@ inline void	CCodeGeneratorPSP::GenerateCACHE( EN64Reg base, s16 offset, u32 cach
+ 		ADDI(PspReg_A0, PspReg_A0, offset);
+ 		JAL( CCodeLabel( reinterpret_cast< const void * >( CPU_InvalidateICacheRange ) ), false );
+ 		ORI(PspReg_A1, PspReg_R0, 0x20);
++		// LoadRegister above may have cached the base in a temporary ($at in fixed-allocation
++		// loops), which the C call clobbers: GCC (PSP) leaves $at alone, clang does not.
++		FlushAllTemporaryRegisters( mRegisterCache, true );
+ 	}
+ 	//else
+ 	//{
 diff --git a/Source/DynaRec/mips/DynaRecStubs.S b/Source/DynaRec/mips/DynaRecStubs.S
-index 912c8be..2ded4a9 100644
+index 912c8be..7e492dc 100644
 --- a/Source/DynaRec/mips/DynaRecStubs.S
 +++ b/Source/DynaRec/mips/DynaRecStubs.S
 @@ -18,6 +18,15 @@
@@ -282,24 +303,27 @@ index 912c8be..2ded4a9 100644
  
  	or		$s7, $a2, $0	# Read address table
  	or		$s6, $a3, $0	# Upper bound
-@@ -131,6 +152,16 @@ _EnterDynaRec:
+@@ -131,6 +152,19 @@ _EnterDynaRec:
  #	of this function to return immediately in the case the gCPUState.StuffToDo is not set.
  #
  _ReturnFromDynaRecIfStuffToDo:
 +#ifdef DAEDALUS_Q2
 +	# Text is read-only on Linux, so test the flag here instead of being patched.
-+	# Only $at is clobbered: callers keep results in $v0 across this call.
++	# Like the PSP's patched 'jr ra; nop', this must preserve every register: the
++	# generated code keeps N64 registers in $at and the temporaries across this call
++	# (loops with fixed register allocation). $at is borrowed and put back.
++	sw		$at, _Temp4($fp)
 +	lw		$at, _StuffToDo($fp)		# StuffToDo
 +	bne		$at, $0, 1f
 +	nop
 +	jr		$ra
-+	nop
++	lw		$at, _Temp4($fp)			# (delay slot) restore $at
 +1:
 +#endif
  
  # Sanity checking logic
  #	lw		$v0, _StuffToDo($fp)		# StuffToDo
-@@ -140,7 +171,7 @@ _ReturnFromDynaRecIfStuffToDo:
+@@ -140,7 +174,7 @@ _ReturnFromDynaRecIfStuffToDo:
  #	nop
  #exception_exit:
  
@@ -308,7 +332,7 @@ index 912c8be..2ded4a9 100644
  	nop
  
  # Fall through to this
-@@ -150,18 +181,18 @@ _ReturnFromDynaRecIfStuffToDo:
+@@ -150,18 +184,18 @@ _ReturnFromDynaRecIfStuffToDo:
  #######################################################################################
  #
  _ReturnFromDynaRec:
@@ -338,7 +362,7 @@ index 912c8be..2ded4a9 100644
  
  #######################################################################################
  #	Check if we need to exit the dynarec system and jump out as necessary.
-@@ -221,7 +252,7 @@ _DirectExitCheckDelay:
+@@ -221,7 +255,7 @@ _DirectExitCheckDelay:
  #
  _DirectExitCheckCheckCount:
  	or		$s0, $ra, $0		# Keep track of return addresss
@@ -347,7 +371,7 @@ index 912c8be..2ded4a9 100644
  	nop
  
  	lw		$v0, _StuffToDo($fp)		# StuffToDo
-@@ -242,7 +273,7 @@ _IndirectExitCheck:
+@@ -242,7 +276,7 @@ _IndirectExitCheck:
  
  	# Can avoid these until _ReturnFromDynaRec?
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
@@ -356,7 +380,7 @@ index 912c8be..2ded4a9 100644
  	sw		$0,  _Delay($fp)		# Delay (NO_DELAY)
  
  	lw		$v0, _StuffToDo($fp)		# StuffToDo
-@@ -250,7 +281,7 @@ _IndirectExitCheck:
+@@ -250,7 +284,7 @@ _IndirectExitCheck:
  	nop
  
  	or		$a0, $s0, $0		# p_map
@@ -365,7 +389,7 @@ index 912c8be..2ded4a9 100644
  	or		$a1, $s1, $0		# exit_pc
  
  	# $v0 holds pointer to indirect target. If it's 0, it means it's not compiled yet
-@@ -281,7 +312,7 @@ _IndirectExitCheck:
+@@ -281,7 +315,7 @@ _IndirectExitCheck:
  	addu	$v1, $v1, $v0
  	lw		$v0, 4($v1)	#offset 4 to get the second pointer
  
@@ -374,7 +398,7 @@ index 912c8be..2ded4a9 100644
  	sw		$a1, _CurrentPC($fp) 	# CurrentPC
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -308,7 +339,7 @@ _IndirectExitCheck:
+@@ -308,7 +342,7 @@ _IndirectExitCheck:
  	lw		$v0, 4($v1)	#offset 4 to get the second pointer
  
  	li		$v1, 1				# EXEC_DELAY
@@ -383,7 +407,7 @@ index 912c8be..2ded4a9 100644
  	sw		$v1, _Delay($fp)		# Delay
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -349,7 +380,7 @@ _IndirectExitCheck:
+@@ -349,7 +383,7 @@ _IndirectExitCheck:
  _WriteBitsDirect_u32:
  	sw		$ra, _Temp1($fp) 	# Temp storage
  
@@ -392,7 +416,7 @@ index 912c8be..2ded4a9 100644
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -365,7 +396,7 @@ _WriteBitsDirectBD_u32:
+@@ -365,7 +399,7 @@ _WriteBitsDirectBD_u32:
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
  	li		$v1, 1				# EXEC_DELAY
  
@@ -401,7 +425,7 @@ index 912c8be..2ded4a9 100644
  	sw		$v1, _Delay($fp)		# Delay
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -378,7 +409,7 @@ _WriteBitsDirectBD_u32:
+@@ -378,7 +412,7 @@ _WriteBitsDirectBD_u32:
  _WriteBitsDirect_u16:
  	sw		$ra, _Temp1($fp) 	# Temp storage
  
@@ -410,7 +434,7 @@ index 912c8be..2ded4a9 100644
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -395,7 +426,7 @@ _WriteBitsDirectBD_u16:
+@@ -395,7 +429,7 @@ _WriteBitsDirectBD_u16:
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
  	li		$v1, 1				# EXEC_DELAY
  
@@ -419,7 +443,7 @@ index 912c8be..2ded4a9 100644
  	sw		$v1, _Delay($fp)		# Delay
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -408,7 +439,7 @@ _WriteBitsDirectBD_u16:
+@@ -408,7 +442,7 @@ _WriteBitsDirectBD_u16:
  _WriteBitsDirect_u8:
  	sw		$ra, _Temp1($fp) 	# Temp storage
  
@@ -428,7 +452,7 @@ index 912c8be..2ded4a9 100644
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -423,7 +454,7 @@ _WriteBitsDirectBD_u8:
+@@ -423,7 +457,7 @@ _WriteBitsDirectBD_u8:
  	sw		$a2, _CurrentPC($fp) 	# CurrentPC
  	li		$v1, 1				# EXEC_DELAY
  
@@ -437,7 +461,7 @@ index 912c8be..2ded4a9 100644
  	sw		$v1, _Delay($fp)		# Delay
  
  	jal		_ReturnFromDynaRecIfStuffToDo
-@@ -505,7 +536,7 @@ dtof_denormal:
+@@ -505,7 +539,7 @@ dtof_denormal:
  	sll		$a2, $a1, 12			/* a2 = a1 << 12 */
  	srl		$v0, $a2, 10			/* v0 = a2 >> 10 */
  	srl		$a2, $a0, 30			/* a2 = a0 >> 30 */
@@ -446,7 +470,7 @@ index 912c8be..2ded4a9 100644
  	li		$a2, 0x00400000			/* a2 = 0x00400000 */
  	or		$v0, $v0, $a2			/* v0 = v0 | a2 */
  	subu	$a2, $zero, $a3			/* a2 = zero - a3 */
-@@ -581,7 +612,7 @@ dtof_inf:
+@@ -581,7 +615,7 @@ dtof_inf:
  	sw		$t6, 56($sp)
  	sw		$t7, 60($sp)
  	sw		$t8, 64($sp)
