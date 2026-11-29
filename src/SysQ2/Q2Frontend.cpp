@@ -62,6 +62,7 @@ struct Settings
 	int frameskip = 1;   // FV_DISABLED, FV_AUTO1, FV_AUTO2, FV_1.. (see RomPreferences.h)
 	int slot = 0;
 	int wheel = 0;       // 0: wheel turns C-left/C-right, 1: wheel steers the stick
+	int resolution = 0;  // 0: 320x240, 1: 160x120 (a quarter of the pixels to draw)
 	std::string last_rom;
 } gSettings;
 
@@ -80,6 +81,7 @@ void LoadSettings()
 		else if (k == "frameskip") gSettings.frameskip = std::clamp(n, 0, 4);
 		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
+		else if (k == "resolution") gSettings.resolution = std::clamp(n, 0, 1);
 		else if (k == "last") gSettings.last_rom = v;
 	}
 }
@@ -88,7 +90,7 @@ void SaveSettings()
 {
 	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
 	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
-	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nlast=" << gSettings.last_rom << "\n";
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\nlast=" << gSettings.last_rom << "\n";
 }
 
 void ApplySettings()
@@ -536,8 +538,19 @@ void ComposeGame(const u32 *pixels, int w, int h)
 		return;
 	}
 	FillRect(0, 0, kW, kH, 0);
-	for (int y = 0; y < std::min(h, kH - gy); ++y)
-		memcpy(gCanvas + (gy + y) * kW + gx, pixels + y * w, sizeof(u32) * std::min(w, kW - gx));
+	if (w == kGameW && h == kGameH)
+	{
+		for (int y = 0; y < std::min(h, kH - gy); ++y)
+			memcpy(gCanvas + (gy + y) * kW + gx, pixels + y * w, sizeof(u32) * std::min(w, kW - gx));
+		return;
+	}
+	// Half resolution: each rendered pixel covers 2x2 on screen.
+	for (int y = 0; y < kGameH && gy + y < kH; ++y)
+	{
+		const u32 *src = pixels + (y * h / kGameH) * w;
+		u32 *dst = gCanvas + (gy + y) * kW + gx;
+		for (int x = 0; x < kGameW; ++x) dst[x] = src[x * w / kGameW];
+	}
 }
 
 // ---- menus ----------------------------------------------------------------------------
@@ -583,7 +596,7 @@ const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
 bool RunGameMenu()
 {
 	q2_audio_reset();
-	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_SCREEN, R_FILTER, R_WHEEL, R_QUIT, R_COUNT };
+	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_SCREEN, R_FILTER, R_WHEEL, R_QUIT, R_COUNT };
 	int selected = 0, scroll = 0;
 	std::vector<u32> frozen(gCanvas, gCanvas + kW * kH);
 	std::string status;
@@ -603,6 +616,8 @@ bool RunGameMenu()
 		rows[R_LOAD] = {"Load state", ""};
 		rows[R_SLOT] = {"State slot", slot};
 		rows[R_SPEED] = {"Frame skip", kFrameskipNames[gSettings.frameskip]};
+		const bool res_now = (gQ2Width == kGameW) == (gSettings.resolution == 0);
+		rows[R_RES] = {"Resolution", std::string(gSettings.resolution ? "Half" : "Full") + (res_now ? "" : " (next game)")};
 		rows[R_SCREEN] = {"Screen", gSettings.screen ? "Large" : "Original"};
 		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
 		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
@@ -632,6 +647,7 @@ bool RunGameMenu()
 			break;
 		case R_SLOT: gSettings.slot = (gSettings.slot + 1) % 10; break;
 		case R_SPEED: gSettings.frameskip = (gSettings.frameskip + 1) % 5; ApplySettings(); break;
+		case R_RES: gSettings.resolution ^= 1; break;
 		case R_SCREEN: gSettings.screen ^= 1; break;
 		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
 		case R_WHEEL: gSettings.wheel ^= 1; break;
@@ -874,6 +890,9 @@ int main(int argc, char **argv)
 		if (rom.empty() || q2_quitting) break;
 		ShowMessage("Loading", rom.stem().string().c_str());
 		gQuitGame = false;
+		// The renderer takes its screen size when the game opens.
+		if (gSettings.resolution) Q2_AllocateFrameBuffers(kGameW / 2, kGameH / 2);
+		else Q2_AllocateFrameBuffers(kGameW, kGameH);
 		if (!System_Open(rom))
 		{
 			ShowMessage("This ROM could not be opened", rom.filename().string().c_str());

@@ -6,7 +6,7 @@ The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the
 
 The archive includes no ROMs.
 
-> **Status: early.** The CPU core and dynarec pass the same CPU test ROMs on MIPS under QEMU as Daedalus' interpreter does. The renderer has its own tests. Games have not been run on a physical Q2 yet, so speed and compatibility there are unknown. Expect slow games and graphics glitches; frame skip helps.
+> **Status: early.** On MIPS under QEMU, the CPU core and dynarec pass the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list (matrices, viewport, Gouraud and textured triangles, TMEM loads) draws correctly through Daedalus' HLE and the rasteriser. Commercial games have not been run on a physical Q2 yet, so speed and compatibility there are unknown. Expect slow games and graphics glitches; frame skip and half resolution help.
 
 ## Install
 
@@ -56,6 +56,7 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 
 - **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
 - **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
+- **Resolution**: Full (320×240) or Half (160×120, a quarter of the pixels to draw, shown at 2×). Takes effect from the next game you start.
 - **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
 - **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear).
 - **Wheel**: C-left/C-right, or steering the stick.
@@ -86,8 +87,11 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 | `bash tools/package.sh` | Packs `dist/n64.zip` |
 | `HOST=1 bash tools/build.sh` | Builds the x86-64 player and `build/host/raster-test` |
 | `build/host/raster-test` | Checks the rasteriser: fills, shading, depth, textures, blending (`--bench` times it) |
-| `RASTER_TEST=1 bash tools/build.sh` | Also builds `build/q2/raster-test` for the Q2 or `qemu-mipsel` |
+| `build/host/hle-test` | Runs a hand-built F3DEX2 display list through Daedalus' HLE and checks the picture, at full and half resolution |
+| `RASTER_TEST=1 bash tools/build.sh` | Also builds `build/q2/raster-test` and `build/q2/hle-test` for the Q2 or `qemu-mipsel` |
 | `make check N64_TESTS=... Q2_ROOTFS=...` | Runs [PeterLemon's CPU test ROMs](https://github.com/PeterLemon/N64) on the MIPS build under `qemu-mipsel -cpu P5600` |
+
+GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. A `v*` tag publishes `n64.zip` as a release.
 
 Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, and `--rom file` to skip the list.
 

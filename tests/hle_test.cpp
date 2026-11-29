@@ -198,6 +198,18 @@ int main(int argc, char **argv)
 		}
 		fclose(f);
 	}
+
+	// The same frame at half resolution (the player's Resolution: Half).
+	gGraphicsPlugin->RomClosed();
+	gGraphicsPlugin.reset();
+	Q2_AllocateFrameBuffers(160, 120);
+	gGraphicsPlugin = CreateGraphicsPlugin();
+	gGraphicsPlugin->ProcessDList();
+	const u32 hred = Px(10, 7), hgreen = Px(149, 7), htex = Px(114, 74), hbg = Px(158, 2);
+	Expect(R(hred) > 200 && G(hred) < 60, "half resolution: red corner at half the coordinates");
+	Expect(G(hgreen) > 200 && R(hgreen) < 70, "half resolution: green corner");
+	Expect(G(htex) > 200 && R(htex) < 40, "half resolution: texture's first block");
+	Expect(R(hbg) == 0x42, "half resolution: background");
 	printf("%s\n", gFailures ? "FAILED" : "all passed");
 	return gFailures ? 1 : 0;
 }

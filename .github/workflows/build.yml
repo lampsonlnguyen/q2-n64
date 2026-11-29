@@ -1,0 +1,80 @@
+name: Build and test
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: q2-n64-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  host:
+    name: Host tests (x86-64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev
+      - name: Sources
+        run: bash tools/fetch-deps.sh
+      - name: Build
+        run: HOST=1 bash tools/build.sh
+      - name: Rasteriser test
+        run: build/host/raster-test && build/host/raster-test --bench
+      - name: Display-list test
+        run: mkdir -p "$RUNNER_TEMP/hle" && cd "$RUNNER_TEMP/hle" && "$GITHUB_WORKSPACE/build/host/hle-test"
+
+  q2:
+    name: Q2 build (MIPS) and tests under qemu
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm cmake ninja-build bison gawk python3 squashfs-tools \
+            qemu-user zip
+      - name: Q2 toolchain cache
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/q2
+          key: q2-toolchain-${{ hashFiles('tools/make-q2-toolchain.sh') }}-v1
+      - name: Q2 toolchain (sysroot from Q2 Pod's update.tar, libc++)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: bash tools/make-q2-toolchain.sh ~/.cache/q2
+      - name: zlib for the sysroot (the firmware's libz.so.1)
+        run: |
+          cp -L ~/.cache/q2/src/root/usr/lib/libz.so.1 ~/.cache/q2/sysroot/lib/
+          ln -sf libz.so.1 ~/.cache/q2/sysroot/lib/libz.so
+      - name: Sources
+        run: bash tools/fetch-deps.sh
+      - name: Build
+        run: |
+          Q2_SYSROOT=~/.cache/q2/sysroot Q2_LIBCXX=~/.cache/q2/libcxx RASTER_TEST=1 bash tools/build.sh
+          bash tools/package.sh
+      - name: Rasteriser and display-list tests on MIPS
+        run: |
+          qemu-mipsel -cpu P5600 -L ~/.cache/q2/src/root build/q2/raster-test
+          mkdir -p "$RUNNER_TEMP/hle" && cd "$RUNNER_TEMP/hle"
+          qemu-mipsel -cpu P5600 -L ~/.cache/q2/src/root "$GITHUB_WORKSPACE/build/q2/hle-test"
+      - name: CPU test ROMs (PeterLemon/N64) with the dynarec
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/PeterLemon/N64 "$RUNNER_TEMP/N64"
+          git -C "$RUNNER_TEMP/N64" sparse-checkout set CPUTest/CPU
+          TESTS="CPUTest/CPU/ADD*/*.N64,CPUTest/CPU/AND/*.N64,CPUTest/CPU/OR/*.N64,CPUTest/CPU/XOR/*.N64,CPUTest/CPU/NOR/*.N64,CPUTest/CPU/SUB*/*.N64,CPUTest/CPU/MULT*/*.N64,CPUTest/CPU/DADD*/*.N64,CPUTest/CPU/DSUB*/*.N64" \
+            python3 -I tests/cpu_tests.py dist/.n64/q2-n64 ~/.cache/q2/src/root "$RUNNER_TEMP/N64" 20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n64-zip
+          path: dist/n64.zip
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/n64.zip --title "N64 $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md || gh release upload "$GITHUB_REF_NAME" dist/n64.zip --clobber
