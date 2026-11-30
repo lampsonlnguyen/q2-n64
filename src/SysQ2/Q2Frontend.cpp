@@ -8,6 +8,7 @@
 #include "SysQ2/RendererQ2.h"
 #include "SysQ2/q2_platform.h"
 #include "SysQ2/Intro.h"
+#include "SysQ2/cover.h"
 
 #include "Core/CPU.h"
 #include "Core/ROM.h"
@@ -68,6 +69,7 @@ struct Settings
 	int resolution = 0;  // 0: 320x240, 1: 160x120 (a quarter of the pixels), 2: 240x180 (about half)
 	int threads = 2;     // drawing threads: 0 same core as the emulation, 1 second core, 2 both cores
 	int show_speed = 0;  // 1: frames drawn per second and emulation speed in a corner
+	int view = 0;        // game list: 0 Cover Flow, 1 list
 	std::string last_rom;
 } gSettings;
 
@@ -86,6 +88,7 @@ void LoadSettings()
 		int n = atoi(v.c_str());
 		if (k == "screen") gSettings.screen = std::clamp(n, 0, 1);
 		else if (k == "filter") gSettings.filter = std::clamp(n, 0, 1);
+		else if (k == "view") gSettings.view = std::clamp(n, 0, 1);
 		else if (k == "frameskip") gSettings.frameskip = std::clamp(n, 0, 4);
 		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
@@ -101,7 +104,7 @@ void SaveSettings()
 {
 	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
 	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
-	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\ndrawing=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nlast=" << gSettings.last_rom << "\n";
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\ndrawing=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nview=" << gSettings.view << "\nlast=" << gSettings.last_rom << "\n";
 }
 
 void ApplySettings()
@@ -305,7 +308,7 @@ void PumpEvents()
 }
 
 // Menu navigation from any source: +1/-1 steps, select, back.
-struct Nav { int step = 0; bool select = false, back = false; bool tap = false; int tap_x = 0, tap_y = 0; };
+struct Nav { int step = 0; bool select = false, back = false, x = false; bool tap = false; int tap_x = 0, tap_y = 0; };
 
 uint64_t gNavRepeatAt;
 Nav TakeNav()
@@ -327,13 +330,16 @@ Nav TakeNav()
 	if (gIn.pressed & (1u << K_CENTRE)) n.select = true;
 	if (gIn.released & (1u << K_RETURN)) n.back = true;
 	if (gIn.released & (1u << K_PLAY)) n.select = true;
-	// Controller: D-pad / stick with repeat, A select, B back.
-	unsigned dir = gIn.pad & (PAD_UP | PAD_DOWN);
-	if (gIn.ly < -16000) dir |= PAD_UP;
-	if (gIn.ly > 16000) dir |= PAD_DOWN;
-	unsigned dir_pressed = gIn.pad_pressed & (PAD_UP | PAD_DOWN);
-	if (dir_pressed) { gNavRepeatAt = now + 380; n.step += (dir_pressed & PAD_DOWN) ? 1 : -1; }
-	else if (dir && now >= gNavRepeatAt) { gNavRepeatAt = now + 90; n.step += (dir & PAD_DOWN) ? 1 : -1; }
+	// Controller: D-pad / stick with repeat (up and left step back, down and right forward,
+	// for lists and Cover Flow alike), A select, B back, X switches the game list's view.
+	const unsigned kBack = PAD_UP | PAD_LEFT, kForward = PAD_DOWN | PAD_RIGHT;
+	unsigned dir = gIn.pad & (kBack | kForward);
+	if (gIn.ly < -16000 || gIn.lx < -16000) dir |= PAD_UP;
+	if (gIn.ly > 16000 || gIn.lx > 16000) dir |= PAD_DOWN;
+	unsigned dir_pressed = gIn.pad_pressed & (kBack | kForward);
+	if (dir_pressed) { gNavRepeatAt = now + 380; n.step += (dir_pressed & kForward) ? 1 : -1; }
+	else if (dir && now >= gNavRepeatAt) { gNavRepeatAt = now + 90; n.step += (dir & kForward) ? 1 : -1; }
+	if (gIn.pad_pressed & PAD_X) n.x = true;
 	if (gIn.pad_pressed & (PAD_A | PAD_MENU)) n.select = true;
 	if (gIn.pad_pressed & (PAD_B | PAD_VIEW)) n.back = true;
 	if (gIn.tap) { n.tap = true; n.tap_x = gIn.tap_x; n.tap_y = gIn.tap_y; }
@@ -695,7 +701,7 @@ std::vector<Rom> ScanRoms()
 {
 	std::vector<Rom> roms;
 	std::error_code ec;
-	for (const fs::path &dir : {gRomDir, gDataDir.parent_path() / "n64"})
+	for (const fs::path &dir : {gRomDir, gDataDir.parent_path() / "n64", gAppDir / "Roms", gAppDir / "ROMs"})
 	{
 		for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
 		{
@@ -713,6 +719,20 @@ std::vector<Rom> ScanRoms()
 }
 
 // Returns the ROM to play, or an empty path to leave the app.
+// A name cut to fit width pixels, with "..." when it doesn't.
+std::string Fit(const std::string &text, int size, int width)
+{
+	if (TextWidth(text.c_str(), size) <= width) return text;
+	std::string t = text;
+	while (!t.empty() && TextWidth((t + "...").c_str(), size) > width) t.pop_back();
+	while (!t.empty() && t.back() == ' ') t.pop_back();
+	return t + "...";
+}
+
+// The game list: Cover Flow (as Pocket Boy and Q2 Pod's own) or a plain list (Settings: view).
+// Cover Flow: the wheel, Previous/Next, a swipe or a controller's D-pad and stick move through
+// the games; Centre, Play/Pause, A or a tap on the middle cover starts one; a tap on a side cover
+// goes to it. The List / Covers button at the top right (or a controller's X) switches views.
 fs::path RunRomList()
 {
 	std::vector<Rom> roms = ScanRoms();
@@ -720,14 +740,50 @@ fs::path RunRomList()
 	int selected = 0, scroll = 0;
 	for (size_t i = 0; i < roms.size(); ++i)
 		if (roms[i].path.filename().string() == gSettings.last_rom) selected = (int)i;
+	const std::string covers = (gDataDir / "Covers").string();
+	float pos = (float)selected, anim_from = pos, drag_origin = pos;
+	uint64_t anim_start = 0;
+	bool dragging = false, was_touching = false;
+	int prefetched = 0;
+	constexpr uint64_t kFlowNs = 170000000ull;
+	const int kToggleX = kW - 70, kToggleY = 4, kToggleW = 62, kToggleH = 28;
 	ClearInput();
 	q2_audio_reset();
+	auto go_to = [&](int index) {
+		index = std::clamp(index, 0, (int)roms.size() - 1);
+		if (index == selected && !dragging) return;
+		anim_from = pos;
+		anim_start = q2_clock_ns();
+		selected = index;
+		prefetched = 0;
+	};
 	for (;;)
 	{
 		if (q2_quitting) return {};
 		PumpEvents();
+		// Touch: a horizontal drag moves the covers with the finger.
+		if (gSettings.view == 0 && !roms.empty())
+		{
+			if (gIn.touching && !was_touching) { drag_origin = pos; dragging = false; anim_start = 0; }
+			if (gIn.touching && (dragging || std::abs(gIn.tx - gIn.tx0) > 10) && gIn.ty0 > 40)
+			{
+				dragging = true;
+				pos = std::clamp(drag_origin - (float)(gIn.tx - gIn.tx0) / COVER_DRAG_PIXELS, -0.4f,
+				                 (float)roms.size() - 0.6f);
+			}
+		}
+		was_touching = gIn.touching;
 		Nav nav = TakeNav();
-		if (!roms.empty()) selected = std::clamp(selected + nav.step, 0, (int)roms.size() - 1);
+		const bool toggle_hit = nav.tap && nav.tap_x >= kToggleX && nav.tap_x < kToggleX + kToggleW &&
+		                        nav.tap_y >= kToggleY && nav.tap_y < kToggleY + kToggleH;
+		if (toggle_hit || nav.x)
+		{
+			gSettings.view ^= 1;
+			SaveSettings();
+			pos = anim_from = (float)selected;
+			anim_start = 0;
+			nav.tap = false;
+		}
 
 		FillRect(0, 0, kW, kH, kBackground);
 		if (roms.empty())
@@ -742,21 +798,108 @@ fs::path RunRomList()
 			if (nav.select || nav.tap) roms = ScanRoms();
 			continue;
 		}
-		std::vector<MenuRow> rows;
-		rows.reserve(roms.size());
-		for (const Rom &r : roms) rows.push_back({r.name, ""});
-		int hit = DrawList("N64", rows, selected, &scroll, 8, kH - 22, nav.tap_x, nav.tap_y, nav.tap);
-		TextCentred(kW / 2, kH - 20, PadPresent() ? "Controller connected" : "Centre plays  -  hold Return to leave", kDim);
+
+		const char *toggle_label = gSettings.view == 0 ? "List" : "Covers";
+		bool launch = false;
+		uint64_t next = q2_clock_ns() + 250000000ull;
+		if (gSettings.view == 1)
+		{
+			if (nav.step) selected = std::clamp(selected + nav.step, 0, (int)roms.size() - 1);
+			std::vector<MenuRow> rows;
+			rows.reserve(roms.size());
+			for (const Rom &r : roms) rows.push_back({r.name, ""});
+			int hit = DrawList("N64", rows, selected, &scroll, 8, kH - 22, nav.tap ? nav.tap_x : -1, nav.tap_y, nav.tap);
+			TextCentred(kW / 2, kH - 20, PadPresent() ? "Controller connected" : "Centre plays  -  hold Return to leave", kDim);
+			if (hit >= 0) { selected = hit; launch = true; }
+			pos = anim_from = (float)selected;
+			next = q2_clock_ns() + 33000000ull;
+		}
+		else
+		{
+			if (nav.step) go_to(selected + nav.step);
+			// A touch that travelled is a swipe, however its samples arrived.
+			const int swipe_dx = nav.tap ? nav.tap_x - gIn.tx0 : 0;
+			if (nav.tap && !dragging && std::abs(swipe_dx) > 10 && gIn.ty0 > 40)
+			{
+				dragging = true;
+				pos = std::clamp(drag_origin - (float)swipe_dx / COVER_DRAG_PIXELS, -0.4f, (float)roms.size() - 0.6f);
+			}
+			// A tap: on the middle cover starts the game, on another goes to it.
+			if (nav.tap && !dragging)
+			{
+				int best = -1;
+				float best_d = 1e9f;
+				for (int i = std::max(0, selected - 4); i <= std::min((int)roms.size() - 1, selected + 4); ++i)
+				{
+					const float d = std::abs(i - pos);
+					if (d < best_d && cover_hit(roms[i].path.parent_path().c_str(), covers.c_str(),
+					                            roms[i].path.filename().c_str(), i - pos, nav.tap_x, nav.tap_y))
+					{
+						best = i;
+						best_d = d;
+					}
+				}
+				if (best == selected && std::abs(pos - selected) < 0.2f) launch = true;
+				else if (best >= 0) go_to(best);
+			}
+			if (nav.tap && dragging)
+			{
+				// The swipe's end: settle on the nearest cover, a flick going one further.
+				dragging = false;
+				go_to((int)std::lround(pos));
+			}
+			if (!gIn.touching && dragging) dragging = false;
+
+			// Ease towards the selection (Pocket Boy's 170 ms cubic).
+			const uint64_t now = q2_clock_ns();
+			if (anim_start && !dragging)
+			{
+				const uint64_t elapsed = now - anim_start;
+				if (elapsed >= kFlowNs) { pos = (float)selected; anim_start = 0; }
+				else
+				{
+					const float r = 1.0f - (float)elapsed / kFlowNs;
+					pos = selected + (anim_from - selected) * r * r * r;
+				}
+			}
+			// Farther covers first, so the middle one overlaps its neighbours.
+			const int mid = std::clamp((int)std::lround(pos), 0, (int)roms.size() - 1);
+			int left = std::max(0, mid - 4), right = std::min((int)roms.size() - 1, mid + 4);
+			uint32_t *canvas = q2_canvas();
+			while (left <= right)
+			{
+				const int i = pos - left > right - pos ? left++ : right--;
+				cover_draw(canvas, roms[i].path.parent_path().c_str(), covers.c_str(), roms[i].path.filename().c_str(),
+				           i - pos, 0);
+			}
+			TextCentred(kW / 2, 254, Fit(roms[mid].name, 20, kW - 24).c_str(), kText, 20);
+			char count[32];
+			snprintf(count, sizeof count, "%d of %zu", mid + 1, roms.size());
+			TextCentred(kW / 2, 284, count, kDim);
+			Text(12, 8, "N64", kText, 20);
+			if (anim_start || dragging) next = now + 16000000ull;
+			else if (prefetched < 8)
+			{
+				// While idle, read the covers around the selection ahead of time.
+				const int i = selected + ((prefetched & 1) ? -(prefetched / 2 + 1) : prefetched / 2 + 1);
+				if (i >= 0 && i < (int)roms.size())
+					cover_prefetch(roms[i].path.parent_path().c_str(), covers.c_str(), roms[i].path.filename().c_str());
+				++prefetched;
+				next = now + 1000000ull;
+			}
+		}
+		FillRound(kToggleX, kToggleY, kToggleW, kToggleH, 8, kPanel);
+		TextCentred(kToggleX + kToggleW / 2, kToggleY + 6, toggle_label, kText);
 		q2_present();
-		if (hit >= 0) { selected = hit; nav.select = true; }
+
 		if (nav.back) return {};
-		if (nav.select)
+		if (nav.select || launch)
 		{
 			gSettings.last_rom = roms[selected].path.filename().string();
 			SaveSettings();
 			return roms[selected].path;
 		}
-		q2_wait(q2_clock_ns() + 33000000ull);
+		q2_wait(next);
 	}
 }
 
@@ -951,6 +1094,8 @@ int main(int argc, char **argv)
 	fs::create_directories(gDataDir / "SaveGames", ec);
 	fs::create_directories(gDataDir / "Languages", ec);   // Daedalus' Translate_Init lists it
 	InstallDataFiles();
+	fs::create_directories(gDataDir / "Covers", ec);
+	cover_cache_open(gDataDir.c_str());
 	if (chdir(gDataDir.c_str()) != 0) perror("chdir");
 
 	// Q2 Pod passes the ALSA device and volume (q2app audio=1).

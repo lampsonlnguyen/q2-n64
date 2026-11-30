@@ -52,6 +52,19 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 | Touch MENU | Opens and closes N64's menu |
 | Return, held | Leave (Q2 Pod closes the game) |
 
+## Choosing a game
+
+Games are shown in **Cover Flow**, as in Pocket Boy and Q2 Pod's own Cover Flow. Turn the
+wheel (clockwise moves right), press Previous/Next, swipe, or use a controller's D-pad or
+left stick to move through them; press Centre, Play/Pause or A, or tap the middle cover, to
+play; tap a side cover to go to it. **List** at the top right (or a controller's X) switches
+to a plain list and back; the choice is remembered.
+
+For a game's cover, put a `.png`, `.jpg` or `.jpeg` with the ROM's name beside it, for
+example `Super Mario 64.png` beside `Super Mario 64.z64` in `q2-n64/ROMs`, or in
+`q2-n64/Covers`. PNGs up to 1024 pixels a side and JPEGs up to 2048 are read (8 MB at most),
+resized once and kept in `q2-n64/.cover-cache`. A game without one shows a plain cartridge.
+
 ## Menu
 
 The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, or touch pick a row; Centre or Play/Pause chooses it; Return, MENU or B closes the menu.
@@ -159,7 +172,7 @@ Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N6
 ## Credits
 
 - [DaedalusX64](https://github.com/DaedalusX64/daedalus) by StrmnNrmn and the DaedalusX64 team (GPL-2.0-or-later).
-- Display, ALSA and input code after [Pocket Boy](https://github.com/SlayTheEarth/q2-boy) (`src/platform.c`), whose font masks (Liberation Sans, SIL OFL) are reused.
+- Display, ALSA and input code after [Pocket Boy](https://github.com/SlayTheEarth/q2-boy) (`src/platform.c`), whose font masks (Liberation Sans, SIL OFL) are reused; Cover Flow's covers (`src/SysQ2/cover.c`) are Pocket Boy's `src/cover.c`, with the libjpeg 7 headers it uses (`src/SysQ2/jpeg7`, IJG licence).
 - The controller feed is [Q2 Devices](https://github.com/DiamondBond/q2-devices)' `/tmp/q2-devices.pad` protocol.
 - `src/SysQ2/crt-q2.c` is Diamond Bond's Q2 start-up code (GPL-2.0-or-later), via q2-pico8.
 - Drawing in 16-row bands on both cores follows [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube)'s software renderer.
