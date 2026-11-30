@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the current VERSION after all tests pass (main only)
+        type: boolean
+        default: false
 concurrency:
   group: q2-n64-${{ github.ref }}
   cancel-in-progress: true
@@ -30,8 +35,6 @@ jobs:
   q2:
     name: Q2 build (MIPS) and tests under qemu
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v6
       - name: Tools
@@ -69,12 +72,68 @@ jobs:
           git -C "$RUNNER_TEMP/N64" sparse-checkout set CPUTest/CPU
           TESTS="CPUTest/CPU/ADD*/*.N64,CPUTest/CPU/AND/*.N64,CPUTest/CPU/OR/*.N64,CPUTest/CPU/XOR/*.N64,CPUTest/CPU/NOR/*.N64,CPUTest/CPU/SUB*/*.N64,CPUTest/CPU/MULT*/*.N64,CPUTest/CPU/DADD*/*.N64,CPUTest/CPU/DSUB*/*.N64" \
             python3 -I tests/cpu_tests.py dist/.n64/q2-n64 ~/.cache/q2/src/root "$RUNNER_TEMP/N64" 20
+      - name: Verify install archive
+        run: |
+          python3 - <<'PY'
+          import stat, zipfile
+          with zipfile.ZipFile('dist/n64.zip') as z:
+              assert z.testzip() is None, 'Corrupt ZIP'
+              assert all(n.startswith('.n64/') for n in z.namelist()), 'Unexpected archive layout'
+              for name in ('.n64/q2app', '.n64/q2-n64', '.n64/roms.ini'):
+                  assert z.getinfo(name).file_size > 0, name
+              assert z.getinfo('.n64/q2-n64').external_attr >> 16 & stat.S_IXUSR, 'Binary is not executable'
+          PY
       - uses: actions/upload-artifact@v6
         with:
           name: n64-zip
           path: dist/n64.zip
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
+          if-no-files-found: error
+  release:
+    name: Publish tested release
+    needs: [host, q2]
+    if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish == true)))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine release version
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/n64.zip --title "N64 $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md || gh release upload "$GITHUB_REF_NAME" dist/n64.zip --clobber
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION"; exit 1; }
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" == "$tag" ]] || { echo "Tag does not match VERSION"; exit 1; }
+          elif [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]]; then
+            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- VERSION; then
+              echo "VERSION unchanged; skipping release"
+              exit 0
+            fi
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already published; not replacing an existing release"
+            exit 0
+          fi
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            [[ "$(git rev-list -n 1 "$tag")" == "$GITHUB_SHA" ]] || { echo "Tag points to a different commit"; exit 1; }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.tag != ''
+        with:
+          name: n64-zip
+          path: dist
+      - name: Publish release
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh release create "$TAG" dist/n64.zip --target "$GITHUB_SHA" --title "N64 $TAG" --notes-file RELEASE_NOTES.md
