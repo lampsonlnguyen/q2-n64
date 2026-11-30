@@ -211,12 +211,13 @@ struct Input
 	uint64_t pad_seen_ms = 0;
 	// wheel as C-buttons / stick
 	int wheel_dir = 0;
+	int wheel_acc = 0;     // menu travel not yet turned into steps
 	uint64_t wheel_until = 0;
 	float wheel_stick = 0.f;
 } gIn;
 
 volatile bool gGameRunning;
-bool gMenuRequested;
+bool gMenuRequested, gMenuClose, gInMenu;
 bool HitsTouchMenu(int x, int y);
 
 bool PadPresent() { return gIn.pad_seen_ms && NowMs() - gIn.pad_seen_ms < 30000; }
@@ -259,7 +260,11 @@ void PumpEvents()
 			if (e.action == 'd')
 			{
 				// The touch MENU button opens the menu on the press itself, however short.
-				if (gGameRunning && HitsTouchMenu(e.x, e.y)) gMenuRequested = true;
+				if (gGameRunning && HitsTouchMenu(e.x, e.y))
+				{
+					if (gInMenu) gMenuClose = true;   // MENU again closes the menu
+					else gMenuRequested = true;
+				}
 				gIn.touching = true;
 				gIn.touch_began = true;
 				gIn.tx = gIn.tx0 = e.x;
@@ -301,12 +306,16 @@ Nav TakeNav()
 {
 	Nav n;
 	const uint64_t now = NowMs();
-	// The wheel: 200 units per turn, about 12 steps per turn.
-	static int wheel_acc;
-	wheel_acc += gIn.wheel;
-	gIn.wheel = 0;
-	while (wheel_acc >= 16) { ++n.step; wheel_acc -= 16; }
-	while (wheel_acc <= -16) { --n.step; wheel_acc += 16; }
+	// The wheel: Q2 Pod sends 200 units a turn, positive anticlockwise. Clockwise moves
+	// down the list, as on an iPod; about 12 steps a turn, and a reversal steps at once.
+	if (gIn.wheel)
+	{
+		if ((gIn.wheel > 0) != (gIn.wheel_acc > 0)) gIn.wheel_acc = 0;
+		gIn.wheel_acc += gIn.wheel;
+		gIn.wheel = 0;
+	}
+	while (gIn.wheel_acc >= 16) { --n.step; gIn.wheel_acc -= 16; }
+	while (gIn.wheel_acc <= -16) { ++n.step; gIn.wheel_acc += 16; }
 	if (gIn.pressed & (1u << K_NEXT)) ++n.step;
 	if (gIn.pressed & (1u << K_PREV)) --n.step;
 	if (gIn.pressed & (1u << K_CENTRE)) n.select = true;
@@ -334,6 +343,7 @@ void ClearInput()
 	gIn.pressed = gIn.released = 0;
 	gIn.pad_pressed = 0;
 	gIn.wheel = 0;
+	gIn.wheel_acc = 0;
 	gIn.tap = gIn.touch_began = false;
 }
 
@@ -406,7 +416,7 @@ void BuildN64Pad(u16 *buttons, s8 *sx, s8 *sy)
 	if (gIn.key[K_NEXT]) b |= R_TRIG;
 	if (gIn.key[K_RETURN]) b |= START_BUTTON;
 
-	// The wheel: C-left/C-right pulses, or steering.
+	// The wheel (positive is anticlockwise, which is left): C-left/C-right pulses, or steering.
 	if (gIn.wheel)
 	{
 		if (gSettings.wheel == 0)
@@ -416,13 +426,13 @@ void BuildN64Pad(u16 *buttons, s8 *sx, s8 *sy)
 		}
 		else
 		{
-			gIn.wheel_stick = std::clamp(gIn.wheel_stick + gIn.wheel * 2.5f, -80.f, 80.f);
+			gIn.wheel_stick = std::clamp(gIn.wheel_stick - gIn.wheel * 2.5f, -80.f, 80.f);
 		}
 		gIn.wheel = 0;
 	}
 	if (gSettings.wheel == 0)
 	{
-		if (gIn.wheel_dir && now < gIn.wheel_until) b |= gIn.wheel_dir > 0 ? R_CBUTTONS : L_CBUTTONS;
+		if (gIn.wheel_dir && now < gIn.wheel_until) b |= gIn.wheel_dir > 0 ? L_CBUTTONS : R_CBUTTONS;
 		else gIn.wheel_dir = 0;
 	}
 	else
@@ -602,7 +612,7 @@ int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, 
 const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
 
 // The in-game menu. Returns false when the player quits the game.
-bool RunGameMenu()
+bool RunGameMenuLoop()
 {
 	q2_audio_reset();
 	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_SHOWSPEED, R_QUIT, R_COUNT };
@@ -643,7 +653,7 @@ bool RunGameMenu()
 		q2_present();
 
 		if (hit >= 0) { selected = hit; nav.select = true; }
-		if (nav.back) { ClearInput(); return true; }
+		if (nav.back || gMenuClose) { ClearInput(); return true; }
 		if (!nav.select) { q2_wait(q2_clock_ns() + 33000000ull); continue; }
 		const fs::path state = gStateDir / (g_ROM.mFileName.stem().string() + ".ss" + std::to_string(gSettings.slot));
 		switch (selected)
@@ -844,6 +854,17 @@ void Q2_ShowFrame(const u32 *pixels, int w, int h)
 		Text(kW - tw - 8, 3, speed, kText);
 	}
 	q2_present();
+}
+
+// The in-game menu: true to resume, false to quit the game.
+bool RunGameMenu()
+{
+	gInMenu = true;
+	gMenuClose = false;
+	const bool resume = RunGameMenuLoop();
+	gInMenu = false;
+	gMenuClose = gMenuRequested = false;   // a MENU press while it was open doesn't open it again
+	return resume;
 }
 
 void Q2_EndOfFrame(bool)

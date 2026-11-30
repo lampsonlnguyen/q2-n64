@@ -6,7 +6,7 @@ The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the
 
 The archive includes no ROMs.
 
-> **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet; the [speed estimate](#speed) below comes from counting the MIPS instructions the player runs. Turn on **Show speed** in the menu to see the real thing. Expect graphics glitches.
+> **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec, and *Super Mario 64* plays: title, intro, the castle grounds, pause, save states and EEPROM saves. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet; the [speed estimate](#speed) below comes from counting the MIPS instructions the player runs. Turn on **Show speed** in the menu to see the real thing. Expect graphics glitches.
 
 ## Install
 
@@ -47,12 +47,14 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 | Previous | Z |
 | Next | R |
 | Return | Start |
-| Wheel | C-left / C-right (or the stick, see **Wheel** in the menu) |
+| Wheel | Anticlockwise C-left, clockwise C-right (or steers the stick, see **Wheel** in the menu) |
 | Touch L, R, Z, START, C buttons | Those buttons |
-| Touch MENU | N64's menu |
+| Touch MENU | Opens and closes N64's menu |
 | Return, held | Leave (Q2 Pod closes the game) |
 
 ## Menu
+
+The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, or touch pick a row; Centre or Play/Pause chooses it; Return, MENU or B closes the menu.
 
 - **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
 - **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
