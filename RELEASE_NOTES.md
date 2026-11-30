@@ -1,4 +1,8 @@
-N64 0.4.6 for Q2 Pod. This is an early emulator release.
+N64 0.4.7 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.7:
+
+- **Installs from Emu Hub.** `.n64/q2-n64` is the player itself again, not a start-up script that ran `.n64/q2-n64.bin`: Emu Hub accepts only a MIPS program there (it stopped at 85% with "Install failed"). Its start-up notes are no longer written to `q2-n64-start.log`; `q2-n64.log` still records each run. Updating a copy you installed by hand leaves a stray `q2-n64.bin` in `.n64`, which you can delete.
 
 New in 0.4.6:
 

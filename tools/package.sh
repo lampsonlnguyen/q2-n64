@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packs dist/n64.zip: one folder, .n64, holding the player, its q2app and the files it needs.
-# Q2 Pod starts .n64/q2-n64, which is tools/q2-n64.sh: it runs the player, .n64/q2-n64.bin,
-# and logs on the card how it started and ended.
+# Q2 Pod starts .n64/q2-n64: the player itself, a MIPS ELF (Emu Hub and the App Store check
+# that, and only mark that one file executable). It logs to q2-n64/q2-n64.log on the card.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dsrc="${DAEDALUS_SRC:-deps/daedalus}"
@@ -10,9 +10,8 @@ pkg=dist/pkg
 stage=$pkg/.n64
 rm -rf "$pkg"
 mkdir -p "$stage/licenses"
-cp dist/.n64/q2-n64 "$stage/q2-n64.bin"
-cp tools/q2-n64.sh "$stage/q2-n64"
-chmod 755 "$stage/q2-n64" "$stage/q2-n64.bin"
+cp dist/.n64/q2-n64 "$stage/q2-n64"
+chmod 755 "$stage/q2-n64"
 cp q2app "$stage/q2app"
 cp "$dsrc/Data/roms.ini" "$stage/roms.ini"
 cp COPYING "$stage/licenses/GPL-2.0.txt"

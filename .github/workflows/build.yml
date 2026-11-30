@@ -79,12 +79,14 @@ jobs:
           with zipfile.ZipFile('dist/n64.zip') as z:
               assert z.testzip() is None, 'Corrupt ZIP'
               assert all(n.startswith('.n64/') for n in z.namelist()), 'Unexpected archive layout'
-              for name in ('.n64/q2app', '.n64/q2-n64', '.n64/q2-n64.bin', '.n64/roms.ini'):
+              for name in ('.n64/q2app', '.n64/q2-n64', '.n64/roms.ini'):
                   assert z.getinfo(name).file_size > 0, name
-              for name in ('.n64/q2-n64', '.n64/q2-n64.bin'):
-                  assert z.getinfo(name).external_attr >> 16 & stat.S_IXUSR, name + ' is not executable'
-              assert z.read('.n64/q2-n64').startswith(b'#!/bin/sh\n'), 'Launcher script missing'
-              assert z.read('.n64/q2-n64.bin')[:4] == b'\x7fELF', 'Player binary missing'
+              assert z.getinfo('.n64/q2-n64').external_attr >> 16 & stat.S_IXUSR, 'q2-n64 is not executable'
+              # Emu Hub installs only a little-endian MIPS ELF at .n64/q2-n64 (EI_CLASS 1,
+              # EI_DATA 1, e_machine 8) and marks only that file executable.
+              h = z.read('.n64/q2-n64')[:20]
+              assert h[:6] == b'\x7fELF\x01\x01' and h[18:20] == b'\x08\x00', 'q2-n64 is not a little-endian MIPS ELF'
+              assert 'q2-n64.bin' not in ' '.join(z.namelist()), 'stray launcher binary'
           PY
       - uses: actions/upload-artifact@v6
         with:
