@@ -1,4 +1,8 @@
-N64 0.4.1 for Q2 Pod. This is an early emulator release.
+N64 0.4.2 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.2:
+
+- **Game sound on the Q2**: a game's sample rate (Mario Kart 64's 26,807 Hz, say) now reopens the audio device; setting it on the already-open device failed on the Q2 ("Could not configure game audio"), so games ran silent.
 
 New in 0.4.1:
 

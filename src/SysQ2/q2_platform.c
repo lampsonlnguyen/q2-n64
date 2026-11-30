@@ -126,16 +126,17 @@ static void audio_release(void) {
     if (jack) dac(0xc0044d1fu, 1);
 }
 
+/* A new rate reopens the PCM: ALSA won't set hardware parameters again on a PCM that has them
+ * (snd_pcm_set_params fails, "Unable to get period size"), which qemu, with no sound card,
+ * never showed. */
 void q2_audio_set_rate(unsigned rate) {
     if (rate < 4000 || rate > 96000 || rate == sample_rate) return;
     sample_rate = rate;
     audio_head = audio_count = 0;
-    if (pcm && snd_pcm_drop(pcm) >= 0 &&
-        snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2,
-                           sample_rate, 1, 90000) != 0) {
-        fprintf(stderr, "Could not configure game audio at %u Hz\n", sample_rate);
-        audio_release();
-    }
+    if (!pcm) return;
+    audio_release();
+    if (q2_audio_open()) fprintf(stderr, "[q2-n64] sound at %u Hz\n", sample_rate);
+    else fprintf(stderr, "Could not configure game audio at %u Hz\n", sample_rate);
 }
 
 void q2_audio_reset(void) {
