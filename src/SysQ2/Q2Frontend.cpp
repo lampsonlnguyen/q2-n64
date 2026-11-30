@@ -716,6 +716,7 @@ std::vector<Rom> ScanRoms()
 fs::path RunRomList()
 {
 	std::vector<Rom> roms = ScanRoms();
+	printf("[q2-n64] %zu ROM%s in %s\n", roms.size(), roms.size() == 1 ? "" : "s", gRomDir.c_str());
 	int selected = 0, scroll = 0;
 	for (size_t i = 0; i < roms.size(); ++i)
 		if (roms[i].path.filename().string() == gSettings.last_rom) selected = (int)i;
@@ -976,7 +977,7 @@ int main(int argc, char **argv)
 			if (fs::exists(intro))
 			{
 				q2_audio_open();
-				Q2_PlayIntro(intro.c_str());
+				printf("[q2-n64] intro %s: %s\n", intro.c_str(), Q2_PlayIntro(intro.c_str()) ? "played" : "not a Q2V1 intro");
 				break;
 			}
 	ShowMessage("N64", "Starting...");
@@ -1022,12 +1023,14 @@ int main(int argc, char **argv)
 		gGameRunning = true;
 		CPU_Run();
 		gGameRunning = false;
+		printf("[q2-n64] game ended%s\n", q2_quitting ? " (Q2 Pod asked the player to stop)" : "");
 		System_Close();
 		q2_audio_reset();
 		if (direct_rom || q2_quitting) break;
 	}
-	Q2_SetThreadedRaster(false);
+	Q2_SetThreadedRaster(0);
 	System_Finalize();
 	q2_platform_close();
+	printf("[q2-n64] closed\n");
 	return 0;
 }

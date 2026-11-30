@@ -138,7 +138,7 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. Both host and MIPS jobs must pass before publishing. A new `VERSION` on `main`, a matching `v*` tag, or a manual workflow run on `main` with `publish` enabled publishes `n64.zip` as a release. Existing releases are not overwritten.
 
-If N64 doesn't start or misbehaves on the Q2, `q2-n64/q2-n64.log` on the card says how far it got (the run before is `q2-n64-previous.log`).
+If N64 doesn't start or misbehaves on the Q2, `q2-n64/q2-n64.log` on the card says how far it got (the run before is `q2-n64-previous.log`): the intro, the ROMs found and where, each game opened and how it ended. Q2 Pod starts `.n64/q2-n64`, a small script (`tools/q2-n64.sh`) that notes the start in `q2-n64/q2-n64-start.log` and then runs the player, `.n64/q2-n64.bin`, in its place; a player that can't even start (a library missing, say) leaves its reason there.
 
 `tests/fbshim.c` runs the real player (not headless) under `qemu-mipsel` on a fake Q2 panel: `LD_PRELOAD` it with `-E`, and `FB_DUMP=dir` writes the frames shown.
 
