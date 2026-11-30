@@ -1,4 +1,10 @@
-N64 0.4.5 for Q2 Pod. This is an early emulator release.
+N64 0.4.6 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.6:
+
+- **No garbage between scenes.** When a game paused drawing to load (half a second or more without display lists), the player read the screen straight from N64 memory, as it does for games drawn by the CPU. A 3D game's frames are drawn by the player itself, not into that memory, so it held leftovers: coloured stripes between scenes. A game that has drawn with display lists now keeps its last frame up through a load, as on a real N64.
+- **Fewer gaps in the sound.** The audio device now buffers 160 ms instead of 90 ms, enough to ride out the slow moments when a game changes scenes (new code to recompile, data to unpack).
+- The log's heartbeat now says how often the sound ran dry and how many samples were dropped, so any remaining gaps show up there.
 
 New in 0.4.5:
 

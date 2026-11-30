@@ -76,6 +76,8 @@ static uint32_t resample_pos;          /* 16.16, from the previous source frame 
 static int resample_prev[2];
 #define PCM_QUEUE 8192
 static int16_t audio_queue[PCM_QUEUE][2];
+static unsigned audio_underruns;   /* the device ran dry: a gap in the sound (for the log) */
+static unsigned audio_dropped;     /* frames dropped from a full queue: a skip (for the log) */
 static unsigned audio_head, audio_count;
 
 static void dac(unsigned long request, int value) {
@@ -111,7 +113,7 @@ int q2_audio_open(void) {
         for (unsigned r = 0; r < sizeof rates / sizeof rates[0]; ++r) {
             if (snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) != 0) break;
             if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2,
-                                   rates[r], 1, 90000) == 0) {
+                                   rates[r], 1, 160000) == 0) {
                 device_rate = rates[r];
                 resample_pos = 0;
                 if (jack) { dac(0xc0044d1bu, 0); dac(0xc0044d1fu, 0); }
@@ -150,6 +152,10 @@ void q2_audio_reset(void) {
 }
 
 unsigned q2_audio_queued(void) { return audio_count; }
+void q2_audio_stats(unsigned *underruns, unsigned *dropped) {
+    *underruns = audio_underruns;
+    *dropped = audio_dropped;
+}
 
 /* Frames at the written (game's) rate that fit in the queue now. */
 unsigned q2_audio_room(void) {
@@ -163,6 +169,7 @@ void q2_audio_service(void) {
         unsigned count = audio_count < span ? audio_count : span;
         snd_pcm_sframes_t written = snd_pcm_writei(pcm, audio_queue[audio_head], count);
         if (written == -EPIPE || written == -ESTRPIPE) {
+            ++audio_underruns;
             written = snd_pcm_recover(pcm, (int)written, 1);
             if (!written) written = snd_pcm_writei(pcm, audio_queue[audio_head], count);
         }
@@ -177,6 +184,7 @@ static void queue_frame(int l, int r) {
     if (audio_count == PCM_QUEUE) { /* full: drop the oldest rather than block the emulator */
         audio_head = (audio_head + 1) % PCM_QUEUE;
         --audio_count;
+        ++audio_dropped;
     }
     unsigned tail = (audio_head + audio_count) % PCM_QUEUE;
     audio_queue[tail][0] = (int16_t)(l * soft_volume / 100);

@@ -1001,6 +1001,9 @@ void *MonitorThread(void *)
 				char stats[160];
 				q2_present_stats(stats, sizeof stats);
 				printf("[q2-n64]   screen: %s\n", stats);
+				unsigned underruns, dropped;
+				q2_audio_stats(&underruns, &dropped);
+				printf("[q2-n64]   sound: ran dry %u times, %u frames dropped, %u queued\n", underruns, dropped, q2_audio_queued());
 				fflush(stdout);
 				last_vis = gQ2VerticalBlanks;
 				last_frames = gFramesShown;

@@ -62,6 +62,8 @@ void q2_audio_write_lr(const int16_t *samples, unsigned frames);  /* ordinary L,
 void q2_audio_service(void);
 void q2_audio_reset(void);
 unsigned q2_audio_queued(void);
+/* Gaps so far, for the log: times the device ran dry, and frames dropped from a full queue. */
+void q2_audio_stats(unsigned *underruns, unsigned *dropped);
 unsigned q2_audio_room(void);   /* frames at the written rate that fit in the queue now */
 int q2_audio_open(void);
 

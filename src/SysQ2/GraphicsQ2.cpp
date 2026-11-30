@@ -104,6 +104,7 @@ public:
 	{
 		++mDisplayLists;
 		mVblsWithoutDisplayList = 0;
+		mDrawsWithRsp = true;
 		DLParser_Process();
 	}
 
@@ -111,7 +112,10 @@ public:
 	// boot screens) sends no display lists and may never flip: show its buffer anyway.
 	void VerticalBlank()
 	{
-		if (++mVblsWithoutDisplayList >= 30)
+		// Not for a game that draws with display lists: those land in our own frame, not in
+		// RDRAM, so during a loading pause RDRAM holds stale memory (the stripes between
+		// scenes). Its last frame stays up instead, as on a real N64.
+		if (++mVblsWithoutDisplayList >= 30 && !mDrawsWithRsp)
 		{
 			if ((mVblsWithoutDisplayList & 3) == 0)
 			{
@@ -138,8 +142,10 @@ public:
 		// in place of the frame, whatever the game has drawn or left in RDRAM.
 		if (mDisplayLists == 0)
 		{
-			if (!ViBlanked()) ShowCpuFramebuffer(current_origin);   // drawn by the CPU
-			else if (ViOn()) ShowBlack();
+			// A flip with nothing new drawn: a game that draws with display lists keeps its
+			// last frame; one that draws with the CPU shows the buffer from RDRAM.
+			if (ViBlanked()) { if (ViOn()) ShowBlack(); }
+			else if (!mDrawsWithRsp) ShowCpuFramebuffer(current_origin);
 		}
 		else if (!gFrameskipActive)
 		{
@@ -255,6 +261,7 @@ private:
 	}
 
 	std::vector<u32> mBlack;
+	bool mDrawsWithRsp = false;
 	u32 mDisplayLists = 0, mVblsWithoutDisplayList = 0;
 	u32 mLastOrigin = 0, mFrame = 0;
 	bool mOldSkip = false, mOlderSkip = false;
