@@ -38,6 +38,8 @@
 
 #include "SysQ2/font.h"
 
+extern unsigned gQ2VerticalBlanks;   // GraphicsQ2.cpp: VI interrupts so far
+
 namespace fs = std::filesystem;
 
 extern EFrameskipValue gFrameskipValue;
@@ -70,6 +72,7 @@ struct Settings
 	int threads = 2;     // drawing threads: 0 same core as the emulation, 1 second core, 2 both cores
 	int show_speed = 0;  // 1: frames drawn per second and emulation speed in a corner
 	int view = 0;        // game list: 0 Cover Flow, 1 list
+	int cpu = 0;         // 0: dynarec (fast), 1: interpreter (slow, for testing)
 	std::string last_rom;
 } gSettings;
 
@@ -89,6 +92,7 @@ void LoadSettings()
 		if (k == "screen") gSettings.screen = std::clamp(n, 0, 1);
 		else if (k == "filter") gSettings.filter = std::clamp(n, 0, 1);
 		else if (k == "view") gSettings.view = std::clamp(n, 0, 1);
+		else if (k == "cpu") gSettings.cpu = std::clamp(n, 0, 1);
 		else if (k == "frameskip") gSettings.frameskip = std::clamp(n, 0, 4);
 		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
@@ -104,7 +108,7 @@ void SaveSettings()
 {
 	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
 	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
-	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\ndrawing=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nview=" << gSettings.view << "\nlast=" << gSettings.last_rom << "\n";
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\ndrawing=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nview=" << gSettings.view << "\ncpu=" << gSettings.cpu << "\nlast=" << gSettings.last_rom << "\n";
 }
 
 void ApplySettings()
@@ -627,7 +631,7 @@ const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
 bool RunGameMenuLoop()
 {
 	q2_audio_reset();
-	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_SHOWSPEED, R_QUIT, R_COUNT };
+	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_SHOWSPEED, R_CPU, R_QUIT, R_COUNT };
 	int selected = 0, scroll = 0;
 	std::vector<u32> frozen(gCanvas, gCanvas + kW * kH);
 	std::string status;
@@ -656,6 +660,8 @@ bool RunGameMenuLoop()
 		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
 		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
 		rows[R_SHOWSPEED] = {"Show speed", gSettings.show_speed ? "On" : "Off"};
+		rows[R_CPU] = {"CPU", std::string(gSettings.cpu ? "Interpreter" : "Dynarec") +
+		                          ((gSettings.cpu == 1) == !gDynarecEnabled ? "" : " (next game)")};
 		rows[R_QUIT] = {"Quit game", ""};
 
 		memcpy(gCanvas, frozen.data(), frozen.size() * sizeof(u32));
@@ -688,6 +694,7 @@ bool RunGameMenuLoop()
 		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
 		case R_WHEEL: gSettings.wheel ^= 1; break;
 		case R_SHOWSPEED: gSettings.show_speed ^= 1; break;
+		case R_CPU: gSettings.cpu ^= 1; break;
 		case R_QUIT: return false;
 		}
 		SaveSettings();
@@ -937,8 +944,27 @@ void *MonitorThread(void *)
 			if (gGameRunning && !gQuitGame) { gQuitGame = true; CPU_Halt("TERM"); }
 			if (NowMs() - quit_at > 2500) { Save_Flush(); _exit(0); }
 		}
-		static unsigned ticks;
-		if (debug && (++ticks & 3) == 0)
+		// While a game runs, the log gets a heartbeat: every 5 s for the first minute, then every
+		// 30 s, so a black screen on a Q2 shows whether the game runs, draws or is stuck.
+		static unsigned ticks, game_ticks;
+		static unsigned last_vis, last_frames;
+		++ticks;
+		if (gGameRunning)
+		{
+			++game_ticks;
+			if ((game_ticks <= 240 && game_ticks % 20 == 0) || game_ticks % 120 == 0)
+			{
+				printf("[q2-n64] %us: VIs %u (+%u) frames %u (+%u) pc %08x dynarec %d fragments %u\n", game_ticks / 4,
+				       gQ2VerticalBlanks, gQ2VerticalBlanks - last_vis, gFramesShown, gFramesShown - last_frames,
+				       gCPUState.CurrentPC, (int)gDynarecEnabled, Q2_FragmentCount());
+				fflush(stdout);
+				last_vis = gQ2VerticalBlanks;
+				last_frames = gFramesShown;
+			}
+		}
+		else
+			game_ticks = last_vis = last_frames = 0;
+		if (debug && (ticks & 3) == 0)
 			fprintf(stderr, "[q2-n64] pc %08x frames %u running %d dynarec %d fragments %u\n", gCPUState.CurrentPC,
 			        gFramesShown, (int)gGameRunning, (int)gDynarecEnabled, Q2_FragmentCount());
 	}
@@ -1158,11 +1184,9 @@ int main(int argc, char **argv)
 		}
 		ApplySettings();
 		gAudioPluginEnabled = APM_ENABLED_SYNC;
-		if (getenv("Q2N64_NODYNAREC"))
-		{
-			gDynarecEnabled = false;
-			CPU_SelectCore();
-		}
+		gDynarecEnabled = !(getenv("Q2N64_NODYNAREC") || gSettings.cpu == 1);
+		CPU_SelectCore();
+		printf("[q2-n64] CPU: %s\n", gDynarecEnabled ? "dynarec" : "interpreter");
 		CRomDB::Get()->Commit();
 		CPreferences::Get()->Commit();
 		gGameRunning = true;
