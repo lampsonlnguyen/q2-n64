@@ -1,4 +1,9 @@
-N64 0.4.3 for Q2 Pod. This is an early emulator release.
+N64 0.4.4 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.4:
+
+- **Clear of the round corners.** The Q2's glass has corners about 80 px round; the touch MENU button, the C buttons, Cover Flow's title and List button, the speed readout and the menus' titles and rows now sit inside them.
+- **Touch controls hide while you use a controller.** A Bluetooth controller (through Q2 Devices) hides them from its first press, and they stay hidden while it lies idle; they come back when it disconnects, or when you touch the screen, until the controller is used again.
 
 New in 0.4.3:
 

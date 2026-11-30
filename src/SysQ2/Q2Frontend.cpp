@@ -52,7 +52,18 @@ const u32 kBackground = 0x0b0b0d, kPanel = 0x1c1c20, kText = 0xf2f2f2, kDim = 0x
 const u32 kAccent = 0x3a7bd5, kAccentText = 0xffffff, kOverlay = 0x2a2a30, kOverlayOn = 0x3a7bd5;
 const u32 kCYellow = 0xe6b422;
 
+
 const int kW = Q2_WIDTH, kH = Q2_HEIGHT;
+
+// The Q2's glass has round corners, about 80 px in radius (Q2-ClassiCube's measure): how far
+// from the left or right edge something spanning rows y0..y1 must start to be clear of them.
+int CornerInset(int y0, int y1, int margin = 4)
+{
+	const int r = 80;
+	const int dy = std::max(0, r - std::min(y0, kH - y1));
+	if (dy == 0) return margin;
+	return (int)(r - std::sqrt((double)(r * r - std::min(dy, r) * std::min(dy, r)))) + margin;
+}
 const int kGameW = 320, kGameH = 240;
 int ResolutionWidth();
 
@@ -220,6 +231,7 @@ struct Input
 	bool touch_began = false;
 	// controller
 	unsigned pad = 0, pad_pressed = 0;
+	bool pad_connected = false, touch_override = false;
 	int lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
 	uint64_t pad_seen_ms = 0;
 	// wheel as C-buttons / stick
@@ -233,7 +245,10 @@ volatile bool gGameRunning;
 bool gMenuRequested, gMenuClose, gInMenu;
 bool HitsTouchMenu(int x, int y);
 
-bool PadPresent() { return gIn.pad_seen_ms && NowMs() - gIn.pad_seen_ms < 30000; }
+// The touch controls follow what was used last: a controller's report hides them, Devices'
+// disconnect line ("p 0 0 0 0 0 0 0") or a touch on the screen shows them again. Reports come only
+// when something changes, so an idle controller sends nothing for as long as it lies there.
+bool PadPresent() { return gIn.pad_connected && !gIn.touch_override; }
 
 int KeyId(int code)
 {
@@ -270,6 +285,15 @@ void PumpEvents()
 			gIn.wheel += e.x;
 			break;
 		case 't':
+			if (e.action == 'd' && gIn.pad_connected && !gIn.touch_override)
+			{
+				// A touch with a controller connected: show the touch controls (this touch
+				// only brings them up) until the controller is used again.
+				gIn.touch_override = true;
+				printf("[q2-n64] screen touched: touch controls shown\n");
+				q2_touch_activity();
+				break;
+			}
 			if (e.action == 'd')
 			{
 				// The touch MENU button opens the menu on the press itself, however short.
@@ -304,6 +328,16 @@ void PumpEvents()
 			gIn.pad = p->buttons;
 			gIn.lx = p->lx; gIn.ly = p->ly; gIn.rx = p->rx; gIn.ry = p->ry; gIn.lt = p->lt; gIn.rt = p->rt;
 			if (p->connected) gIn.pad_seen_ms = now;
+			if (p->connected && gIn.touch_override)
+			{
+				gIn.touch_override = false;
+				printf("[q2-n64] controller used: touch controls hidden\n");
+			}
+			if (p->connected != gIn.pad_connected)
+			{
+				gIn.pad_connected = p->connected;
+				printf("[q2-n64] controller %s\n", p->connected ? "connected: touch controls hidden" : "disconnected");
+			}
 			break;
 		}
 		}
@@ -370,15 +404,16 @@ void ClearInput()
 struct TouchButton { int x, y, w, h; u16 n64; const char *label; bool round; };
 enum { TB_MENU = 0xffff };
 const TouchButton kTouchButtons[] = {
-	{301, 242, 26, 24, U_CBUTTONS, "", true},
-	{301, 290, 26, 24, D_CBUTTONS, "", true},
-	{275, 266, 26, 24, L_CBUTTONS, "", true},
-	{327, 266, 26, 24, R_CBUTTONS, "", true},
+	// C buttons, in from the bottom-right corner's curve
+	{291, 236, 26, 24, U_CBUTTONS, "", true},
+	{291, 284, 26, 24, D_CBUTTONS, "", true},
+	{265, 260, 26, 24, L_CBUTTONS, "", true},
+	{317, 260, 26, 24, R_CBUTTONS, "", true},
 	{118, 248, 56, 26, L_TRIG, "L", false},
 	{180, 248, 56, 26, R_TRIG, "R", false},
 	{118, 284, 56, 26, Z_TRIG, "Z", false},
 	{180, 284, 56, 26, START_BUTTON, "START", false},
-	{6, 290, 52, 24, TB_MENU, "MENU", false},
+	{40, 282, 56, 26, TB_MENU, "MENU", false},   // in from the bottom-left corner's curve
 };
 const int kStickRadius = 44;
 
@@ -592,11 +627,14 @@ void ComposeGame(const u32 *pixels, int w, int h)
 struct MenuRow { std::string label, value; };
 
 // Draws a list panel; returns the row a tap landed on, or -1.
+std::string Fit(const std::string &text, int size, int width);
+
 int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, int *scroll, int top, int bottom,
              int tap_x, int tap_y, bool tapped)
 {
 	const int row_h = 34;
-	Text(16, top, title, kText, 20);
+	const int title_x = std::max(16, CornerInset(top, top + 22, 8));
+	Text(title_x, top, Fit(title, 20, kW - 2 * title_x).c_str(), kText, 20);
 	const int list_top = top + 32;
 	const int visible = std::max(1, (bottom - list_top) / row_h);
 	if (selected < *scroll) *scroll = selected;
@@ -607,20 +645,21 @@ int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, 
 	{
 		const int idx = *scroll + i, y = list_top + i * row_h;
 		const bool sel = idx == selected;
-		if (sel) FillRound(8, y, kW - 16, row_h - 4, 8, kAccent);
+		const int x = std::max(8, CornerInset(y, y + row_h - 4));   // clear of the round corners
+		if (sel) FillRound(x, y, kW - 2 * x, row_h - 4, 8, kAccent);
 		const MenuRow &r = rows[idx];
 		const int value_w = r.value.empty() ? 0 : TextWidth(r.value.c_str(), 16) + 12;
-		Text(20, y + 7, r.label.c_str(), sel ? kAccentText : kText, 16, kW - 20 - value_w);
-		if (!r.value.empty()) Text(kW - 20 - value_w + 12, y + 7, r.value.c_str(), sel ? kAccentText : kDim);
+		Text(x + 12, y + 7, r.label.c_str(), sel ? kAccentText : kText, 16, kW - x - 12 - value_w);
+		if (!r.value.empty()) Text(kW - x - 12 - value_w + 12, y + 7, r.value.c_str(), sel ? kAccentText : kDim);
 		if (tapped && tap_y >= y && tap_y < y + row_h && tap_x >= 8 && tap_x < kW - 8) hit = idx;
 	}
 	if ((int)rows.size() > visible)
 	{
-		// scroll bar
+		// scroll bar, clear of the corners at its ends
 		const int track = visible * row_h - 4;
 		const int bar = std::max(16, track * visible / (int)rows.size());
 		const int pos = (track - bar) * *scroll / std::max(1, (int)rows.size() - visible);
-		FillRound(kW - 5, list_top + pos, 3, bar, 1, kDim);
+		FillRound(kW - std::max(5, CornerInset(list_top + pos, list_top + pos + bar, 2)), list_top + pos, 3, bar, 1, kDim);
 	}
 	return hit;
 }
@@ -753,7 +792,9 @@ fs::path RunRomList()
 	bool dragging = false, was_touching = false;
 	int prefetched = 0;
 	constexpr uint64_t kFlowNs = 170000000ull;
-	const int kToggleX = kW - 70, kToggleY = 4, kToggleW = 62, kToggleH = 28;
+	// The List / Covers button and the title, in from the top corners' curves.
+	const int kToggleW = 66, kToggleH = 28, kToggleY = 8;
+	const int kToggleX = kW - CornerInset(kToggleY, kToggleY + kToggleH) - kToggleW;
 	ClearInput();
 	q2_audio_reset();
 	auto go_to = [&](int index) {
@@ -795,7 +836,7 @@ fs::path RunRomList()
 		FillRect(0, 0, kW, kH, kBackground);
 		if (roms.empty())
 		{
-			Text(16, 8, "N64", kText, 20);
+			Text(CornerInset(8, 30, 6), 8, "N64", kText, 20);
 			TextCentred(kW / 2, 120, "No games yet", kText, 20);
 			TextCentred(kW / 2, 156, "Copy .z64, .n64 or .v64 ROMs to", kDim);
 			TextCentred(kW / 2, 176, "q2-n64/ROMs on the card.", kDim);
@@ -883,7 +924,7 @@ fs::path RunRomList()
 			char count[32];
 			snprintf(count, sizeof count, "%d of %zu", mid + 1, roms.size());
 			TextCentred(kW / 2, 284, count, kDim);
-			Text(12, 8, "N64", kText, 20);
+			Text(CornerInset(8, 30, 6), 8, "N64", kText, 20);
 			if (anim_start || dragging) next = now + 16000000ull;
 			else if (prefetched < 8)
 			{
@@ -1030,8 +1071,9 @@ void Q2_ShowFrame(const u32 *pixels, int w, int h)
 	if (gSettings.show_speed && speed[0])
 	{
 		const int tw = TextWidth(speed, 16);
-		FillRound(kW - tw - 14, 2, tw + 12, 20, 6, 0x000000, 150);
-		Text(kW - tw - 8, 3, speed, kText);
+		const int right = kW - CornerInset(6, 26, 4);   // in from the top-right corner's curve
+		FillRound(right - tw - 12, 6, tw + 12, 20, 6, 0x000000, 150);
+		Text(right - tw - 6, 7, speed, kText);
 	}
 	q2_present();
 }

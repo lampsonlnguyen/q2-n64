@@ -37,6 +37,9 @@ Pair an Xbox controller (or another Bluetooth Classic gamepad) in **System setti
 
 ### Without a controller
 
+The touch controls show unless a controller is in use: they hide from a controller's first press, and come back when it disconnects or when you touch the screen.
+
+
 The picture sits at the top of the screen with touch controls below it. The Q2 reports one touch at a time, so the stick and the touch buttons can't be used together; the Q2's own buttons can.
 
 | Q2 | N64 |
