@@ -108,7 +108,7 @@ bool Q2_PlayIntro(const char *path)
 			if (Skipped()) { done = true; break; }
 			const uint64_t now = q2_clock_ns();
 			if (now >= due) break;
-			q2_wait(std::min(due, now + 10000000ull));
+			q2_wait(std::min<size_t>(due, now + 10000000ull));
 		}
 		if (!done) q2_present();
 	}
