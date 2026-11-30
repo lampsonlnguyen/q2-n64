@@ -284,6 +284,13 @@ struct PointSetup
 	int max_u, max_v;             // last texel inside a clamped tile (bilinear)
 };
 
+struct IdentityTable
+{
+	u8 v[kSpan];
+	constexpr IdentityTable() : v() { for (int i = 0; i < kSpan; ++i) v[i] = (u8)i; }
+};
+constexpr IdentityTable kIdentity;
+
 struct RasterCtx;
 using PointFn = void (*)(const PointSetup &, const RasterCtx &, int (*)[kSpan], int);
 PointFn SetupPoint(const TexUnit &t, PointSetup &p, bool bilinear);
@@ -306,7 +313,8 @@ struct RasterCtx
 	int nconst = 0;
 	int si[kSpan], ti[kSpan];   // texture coordinates (10.5) of the run's pixels
 	int zi[kSpan];              // depth of the pixels kept
-	u8 idx[kSpan];              // run offsets of the pixels kept
+	const u8 *idx = nullptr;    // run offsets of the pixels kept: idx_buf, or kIdentity
+	u8 idx_buf[kSpan];
 	u8 sel[kSpan];              // after the alpha test
 };
 
@@ -695,22 +703,28 @@ void RasterTriangle(RasterCtx &cx, const State &st, const SVtx &a, const SVtx &b
 			int m = 0;
 			if (st.ztest)
 			{
+				cx.idx = cx.idx_buf;
 				const int zbias = st.zbias;
 				for (int k = 0; k < n; ++k, z += dz)
 				{
 					int zi = z >> 8;
 					zi = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
 					if (zi - zbias > (int)zdst[k]) continue;
-					cx.idx[m] = (u8)k; cx.zi[m] = zi; ++m;
+					cx.idx_buf[m] = (u8)k; cx.zi[m] = zi; ++m;
 				}
 			}
 			else
 			{
-				for (int k = 0; k < n; ++k, z += dz)
-				{
-					int zi = z >> 8;
-					cx.idx[k] = (u8)k; cx.zi[k] = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
-				}
+				// Every pixel is kept; depth is needed only to write it.
+				if (st.zwrite)
+					for (int k = 0; k < n; ++k, z += dz)
+					{
+						const int zi = z >> 8;
+						cx.zi[k] = zi < 0 ? 0 : zi > 65535 ? 65535 : zi;
+					}
+				else
+					z += dz * n;
+				cx.idx = kIdentity.v;
 				m = n;
 			}
 

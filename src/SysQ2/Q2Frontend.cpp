@@ -49,6 +49,7 @@ const u32 kCYellow = 0xe6b422;
 
 const int kW = Q2_WIDTH, kH = Q2_HEIGHT;
 const int kGameW = 320, kGameH = 240;
+int ResolutionWidth();
 
 uint64_t NowMs() { return q2_clock_ns() / 1000000ull; }
 
@@ -62,11 +63,14 @@ struct Settings
 	int frameskip = 1;   // FV_DISABLED, FV_AUTO1, FV_AUTO2, FV_1.. (see RomPreferences.h)
 	int slot = 0;
 	int wheel = 0;       // 0: wheel turns C-left/C-right, 1: wheel steers the stick
-	int resolution = 0;  // 0: 320x240, 1: 160x120 (a quarter of the pixels to draw)
+	int resolution = 0;  // 0: 320x240, 1: 160x120 (a quarter of the pixels), 2: 240x180 (about half)
 	int threads = 2;     // drawing threads: 0 same core as the emulation, 1 second core, 2 both cores
 	int show_speed = 0;  // 1: frames drawn per second and emulation speed in a corner
 	std::string last_rom;
 } gSettings;
+
+// The width the game is drawn at (3:4 high).
+int ResolutionWidth() { return gSettings.resolution == 1 ? kGameW / 2 : gSettings.resolution == 2 ? kGameW * 3 / 4 : kGameW; }
 
 void LoadSettings()
 {
@@ -83,7 +87,7 @@ void LoadSettings()
 		else if (k == "frameskip") gSettings.frameskip = std::clamp(n, 0, 4);
 		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
-		else if (k == "resolution") gSettings.resolution = std::clamp(n, 0, 1);
+		else if (k == "resolution") gSettings.resolution = std::clamp(n, 0, 2);
 		else if (k == "drawing") gSettings.threads = std::clamp(n, 0, 2);
 		else if (k == "threads") gSettings.threads = n ? 2 : 0;   // before 0.2: 0 same core, 1 second core
 		else if (k == "speed") gSettings.show_speed = std::clamp(n, 0, 1);
@@ -563,7 +567,7 @@ void ComposeGame(const u32 *pixels, int w, int h)
 			memcpy(gCanvas + (gy + y) * kW + gx, pixels + y * w, sizeof(u32) * std::min(w, kW - gx));
 		return;
 	}
-	// Half resolution: each rendered pixel covers 2x2 on screen.
+	// Half or three-quarter resolution: nearest pixel, stretched to 320x240.
 	for (int y = 0; y < kGameH && gy + y < kH; ++y)
 	{
 		const u32 *src = pixels + (y * h / kGameH) * w;
@@ -635,8 +639,9 @@ bool RunGameMenuLoop()
 		rows[R_LOAD] = {"Load state", ""};
 		rows[R_SLOT] = {"State slot", slot};
 		rows[R_SPEED] = {"Frame skip", kFrameskipNames[gSettings.frameskip]};
-		const bool res_now = (gQ2Width == kGameW) == (gSettings.resolution == 0);
-		rows[R_RES] = {"Resolution", std::string(gSettings.resolution ? "Half" : "Full") + (res_now ? "" : " (next game)")};
+		static const char *const kResNames[] = {"Full", "Half", "3/4"};
+		const bool res_now = gQ2Width == ResolutionWidth();
+		rows[R_RES] = {"Resolution", std::string(kResNames[gSettings.resolution]) + (res_now ? "" : " (next game)")};
 		static const char *const kDrawing[] = {"Same core", "Second core", "Both cores"};
 		rows[R_THREADS] = {"Drawing", kDrawing[gSettings.threads]};
 		rows[R_SCREEN] = {"Screen", gSettings.screen ? "Large" : "Original"};
@@ -669,7 +674,7 @@ bool RunGameMenuLoop()
 			break;
 		case R_SLOT: gSettings.slot = (gSettings.slot + 1) % 10; break;
 		case R_SPEED: gSettings.frameskip = (gSettings.frameskip + 1) % 5; ApplySettings(); break;
-		case R_RES: gSettings.resolution ^= 1; break;
+		case R_RES: gSettings.resolution = gSettings.resolution == 0 ? 2 : gSettings.resolution == 2 ? 1 : 0; break;   // Full, 3/4, Half
 		case R_THREADS: gSettings.threads = (gSettings.threads + 1) % 3; ApplySettings(); break;
 		case R_SCREEN: gSettings.screen ^= 1; break;
 		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
@@ -950,8 +955,7 @@ int main(int argc, char **argv)
 		ShowMessage("Loading", rom.stem().string().c_str());
 		gQuitGame = false;
 		// The renderer takes its screen size when the game opens.
-		if (gSettings.resolution) Q2_AllocateFrameBuffers(kGameW / 2, kGameH / 2);
-		else Q2_AllocateFrameBuffers(kGameW, kGameH);
+		Q2_AllocateFrameBuffers(ResolutionWidth(), ResolutionWidth() * 3 / 4);
 		if (!System_Open(rom))
 		{
 			ShowMessage("This ROM could not be opened", rom.filename().string().c_str());

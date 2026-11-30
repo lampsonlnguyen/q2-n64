@@ -58,7 +58,7 @@ The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, 
 
 - **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
 - **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
-- **Resolution**: Full (320×240) or Half (160×120, a quarter of the pixels to draw, shown at 2×). Takes effect from the next game you start.
+- **Resolution**: Full (320×240), 3/4 (240×180, 56% of the pixels to draw) or Half (160×120, a quarter), stretched to 320×240. Takes effect from the next game you start.
 - **Drawing**: Both cores (default), Second core or Same core. The emulation thread queues triangles and drawing threads draw them: with Both cores two threads each draw their own 16-row bands of every triangle (as [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube) does), sharing the X2000's two cores with the emulation; with Second core one thread draws everything. Same core draws on the emulation thread. If the Q2 ever freezes with Both cores, try Second core.
 - **Screen**: Original (1:1, 320×240) or Large (fills the width). With touch controls, Original is always used.
 - **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear where the game asks for it, as on a real N64). Sharp makes textures seen up close blocky; Smooth costs about 60% more drawing.
@@ -90,10 +90,13 @@ instructions per clock, which isn't published, so 0.7 to 1.0 at 1.2 GHz is assum
 | --- | --- | --- |
 | 0.1 (one drawing thread, per-pixel combiner) | 234 M/s | 1679 M/s on one thread |
 | 0.2 (compiled combiner, both cores) | 239 M/s | 396 + 353 M/s on two threads |
+| 0.3 (fewer per-pixel lists) | 239 M/s | 376 + 336 M/s; 224 + 197 M/s at 3/4 resolution |
 
-With 0.2 the two cores carry about 0.5 G instructions per emulated second each, roughly
-40 to 60% of their time at the assumed rate, so the game should run at full speed (its
-own 20 frames a second) with room to spare. A simulated X2000 cache (32 KB L1s, 512 KB L2)
+With 0.3 the two cores carry about 0.48 G instructions per emulated second each, roughly
+40 to 57% of their time at the assumed rate, so the game should run at full speed (its
+own 20 frames a second) with room to spare. A game of similar scenes at 30 frames a second
+would need about half as much drawing again: about 0.65 G per core, 55 to 80% at full
+resolution, or about 0.45 G at 3/4. A simulated X2000 cache (32 KB L1s, 512 KB L2)
 gave the drawing 0.2% L1 data misses, so it's limited by arithmetic, not memory.
 Under QEMU on a desktop, frames are checked against the old renderer's to the pixel.
 
