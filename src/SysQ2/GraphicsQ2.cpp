@@ -26,6 +26,7 @@ extern bool gFrameskipActive;
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 bool gFullScreenMode = true;
 EFrameskipValue gFrameskipValue = FV_DISABLED;
@@ -114,7 +115,7 @@ public:
 		{
 			if ((mVblsWithoutDisplayList & 3) == 0)
 			{
-				ShowCpuFramebuffer(Memory_VI_GetRegister(VI_ORIGIN_REG));
+				if (!ViBlanked()) ShowCpuFramebuffer(Memory_VI_GetRegister(VI_ORIGIN_REG));
 				Q2_EndOfFrame(true);
 			}
 		}
@@ -133,10 +134,18 @@ public:
 		const f32 inv_fsync = fsync > 0.f ? 1.0f / fsync : 1.0f;
 		gVISyncRate = std::clamp((u32)(1500.0f * inv_fsync), 1500u, 4000u);
 
+		// A blanked VI (osViBlack, or not set up yet) puts nothing on the TV: show black
+		// in place of the frame, whatever the game has drawn or left in RDRAM.
 		if (mDisplayLists == 0)
-			ShowCpuFramebuffer(current_origin);   // drawn by the CPU, not the RSP
+		{
+			if (!ViBlanked()) ShowCpuFramebuffer(current_origin);   // drawn by the CPU
+			else if (ViOn()) ShowBlack();
+		}
 		else if (!gFrameskipActive)
-			CGraphicsContext::Get()->UpdateFrame(false);
+		{
+			if (ViBlanked()) ShowBlack();
+			else CGraphicsContext::Get()->UpdateFrame(false);
+		}
 		mDisplayLists = 0;
 		Q2_EndOfFrame(!gFrameskipActive);
 
@@ -159,6 +168,27 @@ public:
 	}
 
 private:
+	// libultra's osViBlack(TRUE) writes 0 to VI_V_START, so the VI sends no picture lines;
+	// games use it while booting and between scenes, when the buffer it points at still
+	// holds whatever RDRAM had (the garbage seen for a second when a game starts).
+	static bool ViBlanked()
+	{
+		const u32 v = Memory_VI_GetRegister(VI_V_START_REG);
+		const u32 start = (v >> 16) & 0x3ff, end = v & 0x3ff;
+		return v == 0 || end <= start;
+	}
+	static bool ViOn()
+	{
+		const u32 type = Memory_VI_GetRegister(VI_STATUS_REG) & 3;
+		return type == 2 || type == 3;
+	}
+	void ShowBlack()
+	{
+		Q2_RasterFinish();
+		mBlack.resize((size_t)gQ2Width * gQ2Height);   // value-initialised: black
+		Q2_ShowFrame(mBlack.data(), gQ2Width, gQ2Height);
+	}
+
 	// Frames the CPU wrote straight into RDRAM (homebrew, test ROMs, some menus): show
 	// the VI's frame buffer as it stands, scaled to the software frame.
 	void ShowCpuFramebuffer(u32 origin)
@@ -224,6 +254,7 @@ private:
 		CGraphicsContext::Get()->UpdateFrame(false);
 	}
 
+	std::vector<u32> mBlack;
 	u32 mDisplayLists = 0, mVblsWithoutDisplayList = 0;
 	u32 mLastOrigin = 0, mFrame = 0;
 	bool mOldSkip = false, mOlderSkip = false;

@@ -1,4 +1,8 @@
-N64 0.4.4 for Q2 Pod. This is an early emulator release.
+N64 0.4.5 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.5:
+
+- **No garbage when a game starts.** While a game boots, or between scenes, it often blanks the TV (libultra's osViBlack, or the video interface not set up yet) while its frame buffer still holds leftover memory. The player showed that buffer anyway, so a second of coloured stripes appeared before the game; a blanked screen now shows black, as on a real N64.
 
 New in 0.4.4:
 
