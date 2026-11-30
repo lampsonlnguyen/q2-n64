@@ -327,7 +327,7 @@ int q2_platform_open(const char *app_id, const char *device, const char *volume)
         struct fb_fix_screeninfo fixed;
         fb = open("/dev/fb0", O_RDWR | O_CLOEXEC);
         if (fb < 0 || ioctl(fb, FBIOGET_VSCREENINFO, &video) || ioctl(fb, FBIOGET_FSCREENINFO, &fixed)) {
-            fprintf(stderr, "No Q2 framebuffer; set Q2N64_HEADLESS=1 to run without a display\n");
+            fprintf(stderr, "No Q2 framebuffer (/dev/fb0: %s); set Q2N64_HEADLESS=1 to run without a display\n", strerror(errno));
             return 0;
         }
         original_y = (int)video.yoffset;
@@ -336,12 +336,14 @@ int q2_platform_open(const char *app_id, const char *device, const char *volume)
         if (video.xres != Q2_HEIGHT || video.yres != Q2_WIDTH || video.yres_virtual < 2 * Q2_WIDTH ||
             video.bits_per_pixel != 32 || stride < Q2_HEIGHT ||
             (size_t)2 * Q2_WIDTH * (size_t)stride * 4 > fixed.smem_len) {
-            fprintf(stderr, "Unexpected framebuffer layout\n");
+            fprintf(stderr, "Unexpected framebuffer layout: %ux%u, virtual %ux%u, %u bpp, line %u, memory %u\n",
+                    video.xres, video.yres, video.xres_virtual, video.yres_virtual, video.bits_per_pixel,
+                    fixed.line_length, fixed.smem_len);
             return 0;
         }
         map_size = fixed.smem_len;
         map = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
-        if (map == MAP_FAILED) { map = NULL; return 0; }
+        if (map == MAP_FAILED) { fprintf(stderr, "mmap of /dev/fb0 failed: %s\n", strerror(errno)); map = NULL; return 0; }
     }
     snprintf(input_path, sizeof input_path, "/tmp/q2-%s.input.sock", app_id);
     sock = bind_dgram(headless && getenv("Q2N64_INPUT") ? getenv("Q2N64_INPUT") : input_path);

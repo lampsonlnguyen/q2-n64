@@ -138,6 +138,10 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. Both host and MIPS jobs must pass before publishing. A new `VERSION` on `main`, a matching `v*` tag, or a manual workflow run on `main` with `publish` enabled publishes `n64.zip` as a release. Existing releases are not overwritten.
 
+If N64 doesn't start or misbehaves on the Q2, `q2-n64/q2-n64.log` on the card says how far it got (the run before is `q2-n64-previous.log`).
+
+`tests/fbshim.c` runs the real player (not headless) under `qemu-mipsel` on a fake Q2 panel: `LD_PRELOAD` it with `-E`, and `FB_DUMP=dir` writes the frames shown.
+
 Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), `Q2N64_WORKERS=0..2` (drawing threads), `Q2N64_NOINTRO=1` (skip the boot intro), `Q2N64_EXIT_AFTER=N` (quit after N vertical blanks, for profiling; with `Q2N64_RAMDUMP=file` also writes RDRAM there, in N64 byte order), and `--rom file` to skip the list.
 
 ### How the dynarec runs on the Q2

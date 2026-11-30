@@ -15,7 +15,7 @@ zlib="${ZLIB_SRC:-$root/deps/zlib}"
 jobs="${JOBS:-$(nproc)}"
 
 defs=(-DDAEDALUS_Q2 -DDAEDALUS_POSIX -DDAEDALUS_GL -DDAEDALUS_ENDIAN_LITTLE -DDAEDALUS_SILENT
-      -DDAEDALUS_ACCURATE_TMEM '-DDAEDALUS_CONFIG_VERSION="Q2"' -D_USE_MATH_DEFINES -DNDEBUG)
+      -DDAEDALUS_ACCURATE_TMEM '-DDAEDALUS_CONFIG_VERSION="Q2"' "-DQ2N64_VERSION=\"$(cat "$root/VERSION" 2>/dev/null)-$(git -C "$root" rev-parse --short HEAD 2>/dev/null)\"" -D_USE_MATH_DEFINES -DNDEBUG)
 inc=(-I"$root/src" -I"$dsrc" -isystem "$glm" -isystem "$zlib")
 if [ -n "${HOST:-}" ]; then
     out=build/host${HOST_SAN:+-san}

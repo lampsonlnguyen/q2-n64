@@ -32,6 +32,7 @@
 #include <system_error>
 #include <pthread.h>
 #include <unistd.h>
+#include <ctime>
 #include <vector>
 
 #include "SysQ2/font.h"
@@ -916,6 +917,31 @@ int main(int argc, char **argv)
 		fs::path card = gAppDir.filename().string().rfind(".", 0) == 0 ? gAppDir.parent_path() : gAppDir;
 		gDataDir = card / "q2-n64";
 	}
+	// Everything the player prints goes to q2-n64/q2-n64.log on the card (the last run's
+	// is kept as q2-n64-previous.log): Q2 Pod shows nothing when a card game fails.
+	{
+		std::error_code lec;
+		fs::create_directories(gDataDir, lec);
+		if (!getenv("Q2N64_HEADLESS") && !getenv("Q2N64_NOLOG"))
+		{
+			const fs::path log = gDataDir / "q2-n64.log";
+			fs::rename(log, gDataDir / "q2-n64-previous.log", lec);
+			if (FILE *f = fopen(log.c_str(), "w"))
+			{
+				fflush(stdout);
+				fflush(stderr);
+				dup2(fileno(f), 1);
+				dup2(fileno(f), 2);
+				fclose(f);
+				setvbuf(stderr, nullptr, _IONBF, 0);
+			}
+		}
+		time_t now = time(nullptr);
+		char when[32];
+		strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&now));
+		printf("[q2-n64] %s, version %s, uid %d, exe %s\n", when, Q2N64_VERSION, (int)getuid(), gAppDir.c_str());
+		for (int i = 1; i < argc; ++i) printf("[q2-n64] arg %d: %s\n", i, argv[i]);
+	}
 	gRomDir = gDataDir / "ROMs";
 	gStateDir = gDataDir / "SaveStates";
 	std::error_code ec;
@@ -933,7 +959,12 @@ int main(int argc, char **argv)
 	for (int i = 1; i + 1 < argc; ++i)
 		if (!strcmp(argv[i], "--rom")) direct_rom = argv[i + 1];
 
-	if (!q2_platform_open("n64", device, volume)) return 1;
+	if (!q2_platform_open("n64", device, volume))
+	{
+		printf("[q2-n64] the Q2's screen or input couldn't be opened\n");
+		return 1;
+	}
+	printf("[q2-n64] screen open\n");
 	pthread_t monitor;
 	pthread_create(&monitor, nullptr, MonitorThread, nullptr);
 	gCanvas = q2_canvas();
@@ -950,20 +981,24 @@ int main(int argc, char **argv)
 			}
 	ShowMessage("N64", "Starting...");
 
+	printf("[q2-n64] starting the emulator\n");
 	if (!System_Init())
 	{
+		printf("[q2-n64] System_Init failed\n");
 		ShowMessage("N64 could not start", "System_Init failed");
 		sleep(3);
 		q2_platform_close();
 		return 1;
 	}
 	q2_audio_open();
+	printf("[q2-n64] ready\n");
 
 	for (;;)
 	{
 		fs::path rom = direct_rom ? fs::path(direct_rom) : RunRomList();
 		if (rom.empty() || q2_quitting) break;
 		ShowMessage("Loading", rom.stem().string().c_str());
+		printf("[q2-n64] opening %s\n", rom.c_str());
 		gQuitGame = false;
 		// The renderer takes its screen size when the game opens.
 		Q2_AllocateFrameBuffers(ResolutionWidth(), ResolutionWidth() * 3 / 4);
