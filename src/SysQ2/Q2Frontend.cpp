@@ -7,6 +7,7 @@
 #include "SysQ2/Q2Frontend.h"
 #include "SysQ2/RendererQ2.h"
 #include "SysQ2/q2_platform.h"
+#include "SysQ2/Intro.h"
 
 #include "Core/CPU.h"
 #include "Core/ROM.h"
@@ -937,6 +938,12 @@ int main(int argc, char **argv)
 	pthread_create(&monitor, nullptr, MonitorThread, nullptr);
 	gCanvas = q2_canvas();
 	LoadSettings();
+	// The owner's boot intro, if there is one (tools/make-intro.py).
+	if (!getenv("Q2N64_NOINTRO") && fs::exists(gDataDir / "intro.q2v"))
+	{
+		q2_audio_open();
+		Q2_PlayIntro((gDataDir / "intro.q2v").c_str());
+	}
 	ShowMessage("N64", "Starting...");
 
 	if (!System_Init())

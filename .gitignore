@@ -2,3 +2,4 @@
 /dist/
 /deps/
 /env.sh
+*.q2v

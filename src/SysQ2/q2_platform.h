@@ -19,7 +19,7 @@ enum { Q2_KEY_RETURN = 170, Q2_KEY_PLAY = 171, Q2_KEY_CENTRE = 218,
        Q2_KEY_PREVIOUS = 222, Q2_KEY_NEXT = 223 };
 
 /* kind: 'k' key (action 'd'/'u', x = code), 't' touch (action 'd'/'m'/'u', x, y in the
- * 375x320 view), 'w' wheel (x = travel, 200 per turn, clockwise positive),
+ * 375x320 view), 'w' wheel (x = travel, 200 per turn, anticlockwise positive),
  * 'p' controller report from Q2 Devices (pad fields below), 'r' resync. */
 typedef struct {
     char kind, action;

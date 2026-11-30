@@ -68,6 +68,21 @@ The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, 
 
 In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGames`.
 
+## Boot intro
+
+The player can open with a short video of your own: put `intro.q2v` in `q2-n64` on the card
+and it plays, with sound, each time the player starts. Any button, tap or controller press
+skips it; delete the file to turn it off. None is included. To make one from any video
+(on a computer with ffmpeg and Python 3):
+
+```sh
+python3 tools/make-intro.py my-clip.mp4 intro.q2v
+```
+
+The picture is scaled to fit the 375×320 screen (a 16:9 clip becomes 374×210 with black
+above and below) at 30 frames a second, with the sound as 32 kHz stereo; a 4-second clip
+is typically 1 to 2 MB. Only use a clip you have the right to copy.
+
 ## Limits
 
 - A game runs at most at its own frame rate: Ocarina of Time draws 20 frames a second on a real N64, Super Mario 64 and Mario Kart 64 30. Drawing faster than the game makes frames isn't possible without changing the game.
@@ -121,7 +136,7 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. A `v*` tag publishes `n64.zip` as a release.
 
-Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), `Q2N64_WORKERS=0..2` (drawing threads), `Q2N64_EXIT_AFTER=N` (quit after N vertical blanks, for profiling; with `Q2N64_RAMDUMP=file` also writes RDRAM there, in N64 byte order), and `--rom file` to skip the list.
+Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N64_DATA=dir`, `Q2N64_DUMP=dir` (frames as PPM), `Q2N64_NODYNAREC=1`, `Q2N64_DEBUG=1`, `Q2N64_NOTHREADS=1` (draw on the emulation thread), `Q2N64_WORKERS=0..2` (drawing threads), `Q2N64_NOINTRO=1` (skip the boot intro), `Q2N64_EXIT_AFTER=N` (quit after N vertical blanks, for profiling; with `Q2N64_RAMDUMP=file` also writes RDRAM there, in N64 byte order), and `--rom file` to skip the list.
 
 ### How the dynarec runs on the Q2
 
