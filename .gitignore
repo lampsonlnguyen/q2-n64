@@ -3,3 +3,4 @@
 /deps/
 /env.sh
 *.q2v
+!intro/intro.q2v

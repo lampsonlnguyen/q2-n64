@@ -72,7 +72,9 @@ In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGame
 
 The player can open with a short video of your own: put `intro.q2v` in `q2-n64` on the card
 and it plays, with sound, each time the player starts. Any button, tap or controller press
-skips it; delete the file to turn it off. None is included. To make one from any video
+skips it; delete the file to turn it off. A build tree can also carry one: `intro/intro.q2v`
+is packed into `n64.zip` (as `.n64/intro.q2v`) when it's there, and is played when the card
+has none of its own. To make one from any video
 (on a computer with ffmpeg and Python 3):
 
 ```sh

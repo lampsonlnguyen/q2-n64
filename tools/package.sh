@@ -11,5 +11,8 @@ mkdir -p "$stage/licenses"
 cp COPYING "$stage/licenses/GPL-2.0.txt"
 cp "$dsrc/copying.txt" "$stage/licenses/DaedalusX64-COPYING.txt"
 cp src/SysQ2/FONT-LICENSE "$stage/licenses/Liberation-Fonts.txt"
-(cd dist && rm -f n64.zip && zip -qX n64.zip .n64/q2app .n64/q2-n64 .n64/roms.ini .n64/licenses/*)
+# The owner's boot intro, if this tree has one (see README, Boot intro).
+extra=()
+if [ -f intro/intro.q2v ]; then cp intro/intro.q2v "$stage/intro.q2v"; extra+=(.n64/intro.q2v); else rm -f "$stage/intro.q2v"; fi
+(cd dist && rm -f n64.zip && zip -qX n64.zip .n64/q2app .n64/q2-n64 .n64/roms.ini .n64/licenses/* "${extra[@]}")
 ls -l dist/n64.zip

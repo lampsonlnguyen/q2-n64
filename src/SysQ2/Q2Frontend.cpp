@@ -938,12 +938,16 @@ int main(int argc, char **argv)
 	pthread_create(&monitor, nullptr, MonitorThread, nullptr);
 	gCanvas = q2_canvas();
 	LoadSettings();
-	// The owner's boot intro, if there is one (tools/make-intro.py).
-	if (!getenv("Q2N64_NOINTRO") && fs::exists(gDataDir / "intro.q2v"))
-	{
-		q2_audio_open();
-		Q2_PlayIntro((gDataDir / "intro.q2v").c_str());
-	}
+	// The owner's boot intro, if there is one (tools/make-intro.py): q2-n64/intro.q2v on
+	// the card, else one packed with the player (intro/intro.q2v in the source tree).
+	if (!getenv("Q2N64_NOINTRO"))
+		for (const fs::path &intro : {gDataDir / "intro.q2v", gAppDir / "intro.q2v"})
+			if (fs::exists(intro))
+			{
+				q2_audio_open();
+				Q2_PlayIntro(intro.c_str());
+				break;
+			}
 	ShowMessage("N64", "Starting...");
 
 	if (!System_Init())
