@@ -3,7 +3,8 @@
  * Q2-ClassiCube's test/fbshim.c: /dev/fb0 becomes a memory file shaped like the Q2's panel
  * (320 x 375 portrait, 32 bpp, red at bit 16, two pages). Each FBIOPAN_DISPLAY is a frame;
  * with FB_DUMP=dir, every FB_DUMP_EVERY-th (default 30) shown page is written there as
- * fbNNNNN.ppm, turned back to the 375 x 320 landscape view. At exit FB_FINAL, if set, gets
+ * fbNNNNN.ppm, turned back to the 375 x 320 landscape view. As on the Q2's display controller,
+ * the top byte is alpha: a pixel with 0 there shows black. At exit FB_FINAL, if set, gets
  * "pans N yoffset N".
  *
  *   qemu-mipsel -E LD_PRELOAD=build/q2/fbshim.so ... dist/.n64/q2-n64
@@ -81,6 +82,7 @@ static void dump(void) {
     for (int y = 0; y < W; ++y)
         for (int x = 0; x < H; ++x) {
             unsigned c = page[x * W + (W - 1 - y)];
+            if (!(c >> 24)) c = 0;
             unsigned char rgb[3] = {(unsigned char)(c >> 16), (unsigned char)(c >> 8), (unsigned char)c};
             fwrite(rgb, 1, 3, o);
         }

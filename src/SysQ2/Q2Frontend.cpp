@@ -957,6 +957,9 @@ void *MonitorThread(void *)
 				printf("[q2-n64] %us: VIs %u (+%u) frames %u (+%u) pc %08x dynarec %d fragments %u\n", game_ticks / 4,
 				       gQ2VerticalBlanks, gQ2VerticalBlanks - last_vis, gFramesShown, gFramesShown - last_frames,
 				       gCPUState.CurrentPC, (int)gDynarecEnabled, Q2_FragmentCount());
+				char stats[160];
+				q2_present_stats(stats, sizeof stats);
+				printf("[q2-n64]   screen: %s\n", stats);
 				fflush(stdout);
 				last_vis = gQ2VerticalBlanks;
 				last_frames = gFramesShown;
@@ -1149,6 +1152,9 @@ int main(int argc, char **argv)
 			{
 				q2_audio_open();
 				printf("[q2-n64] intro %s: %s\n", intro.c_str(), Q2_PlayIntro(intro.c_str()) ? "played" : "not a Q2V1 intro");
+				char stats[160];
+				q2_present_stats(stats, sizeof stats);
+				printf("[q2-n64]   screen: %s\n", stats);
 				break;
 			}
 	ShowMessage("N64", "Starting...");

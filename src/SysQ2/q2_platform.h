@@ -54,12 +54,15 @@ void q2_touch_activity(void);
 
 uint32_t *q2_canvas(void);                 /* 375x320 XRGB8888 */
 void q2_present(void);
+void q2_present_stats(char *out, unsigned size);   /* for the log; resets the slowest flip */
 
 void q2_audio_set_rate(unsigned rate);
-void q2_audio_write(const int16_t *samples, unsigned frames);
+void q2_audio_write(const int16_t *samples, unsigned frames);     /* N64 order: R, L in memory */
+void q2_audio_write_lr(const int16_t *samples, unsigned frames);  /* ordinary L, R */
 void q2_audio_service(void);
 void q2_audio_reset(void);
 unsigned q2_audio_queued(void);
+unsigned q2_audio_room(void);   /* frames at the written rate that fit in the queue now */
 int q2_audio_open(void);
 
 uint64_t q2_clock_ns(void);

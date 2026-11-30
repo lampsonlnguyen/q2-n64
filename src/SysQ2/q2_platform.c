@@ -70,7 +70,10 @@ int snd_pcm_close(snd_pcm_t *p) { (void)p; return 0; }
 static snd_pcm_t *pcm;
 static char audio_device[64] = "plughw:0,0";
 static int soft_volume = 100, jack;
-static unsigned sample_rate = 44100;
+static unsigned sample_rate = 44100; /* the rate written (the game's) */
+static unsigned device_rate;          /* the PCM's: a standard rate, resampled to */
+static uint32_t resample_pos;          /* 16.16, from the previous source frame */
+static int resample_prev[2];
 #define PCM_QUEUE 8192
 static int16_t audio_queue[PCM_QUEUE][2];
 static unsigned audio_head, audio_count;
@@ -101,11 +104,18 @@ int q2_audio_open(void) {
     }
     jack = !strcmp(device, "plughw:0,0");
     setenv("LIBASOUND_THREAD_SAFE", "0", 1);
+    /* The PCM runs at a standard rate and games' own rates (Mario Kart 64's 26,807 Hz, which the
+     * Q2's ALSA refuses: "Unable to get period size") are resampled to it in q2_audio_write. */
+    static const unsigned rates[] = {48000, 44100, 32000};
     for (int i = 0; i < (jack ? 20 : 35) && !q2_quitting; ++i) {
-        if (snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) == 0) {
+        for (unsigned r = 0; r < sizeof rates / sizeof rates[0]; ++r) {
+            if (snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) != 0) break;
             if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2,
-                                   sample_rate, 1, 90000) == 0) {
+                                   rates[r], 1, 90000) == 0) {
+                device_rate = rates[r];
+                resample_pos = 0;
                 if (jack) { dac(0xc0044d1bu, 0); dac(0xc0044d1fu, 0); }
+                fprintf(stderr, "[q2-n64] sound: %s at %u Hz\n", device, device_rate);
                 return 1;
             }
             snd_pcm_close(pcm);
@@ -126,17 +136,12 @@ static void audio_release(void) {
     if (jack) dac(0xc0044d1fu, 1);
 }
 
-/* A new rate reopens the PCM: ALSA won't set hardware parameters again on a PCM that has them
- * (snd_pcm_set_params fails, "Unable to get period size"), which qemu, with no sound card,
- * never showed. */
+/* A game's own rate: what it writes is resampled to the PCM's (q2_audio_open). */
 void q2_audio_set_rate(unsigned rate) {
     if (rate < 4000 || rate > 96000 || rate == sample_rate) return;
     sample_rate = rate;
-    audio_head = audio_count = 0;
-    if (!pcm) return;
-    audio_release();
-    if (q2_audio_open()) fprintf(stderr, "[q2-n64] sound at %u Hz\n", sample_rate);
-    else fprintf(stderr, "Could not configure game audio at %u Hz\n", sample_rate);
+    resample_pos = 0;
+    fprintf(stderr, "[q2-n64] game sound at %u Hz\n", rate);
 }
 
 void q2_audio_reset(void) {
@@ -145,6 +150,12 @@ void q2_audio_reset(void) {
 }
 
 unsigned q2_audio_queued(void) { return audio_count; }
+
+/* Frames at the written (game's) rate that fit in the queue now. */
+unsigned q2_audio_room(void) {
+    if (!pcm || !device_rate) return 0;
+    return (unsigned)((uint64_t)(PCM_QUEUE - audio_count) * sample_rate / device_rate);
+}
 
 void q2_audio_service(void) {
     while (pcm && audio_count) {
@@ -162,35 +173,42 @@ void q2_audio_service(void) {
     }
 }
 
-void q2_audio_write(const int16_t *samples, unsigned frames) {
-    if (!pcm) return;
-    q2_audio_service();
-    if (frames > PCM_QUEUE - audio_count) {
-        /* Drop the oldest queued audio rather than block the emulator. */
-        unsigned trim = frames - (PCM_QUEUE - audio_count);
-        unsigned queued_trim = trim < audio_count ? trim : audio_count;
-        audio_head = (audio_head + queued_trim) % PCM_QUEUE;
-        audio_count -= queued_trim;
-        samples += (trim - queued_trim) * 2;
-        frames -= trim - queued_trim;
+static void queue_frame(int l, int r) {
+    if (audio_count == PCM_QUEUE) { /* full: drop the oldest rather than block the emulator */
+        audio_head = (audio_head + 1) % PCM_QUEUE;
+        --audio_count;
     }
     unsigned tail = (audio_head + audio_count) % PCM_QUEUE;
-    while (frames) {
-        unsigned count = PCM_QUEUE - tail < frames ? PCM_QUEUE - tail : frames;
+    audio_queue[tail][0] = (int16_t)(l * soft_volume / 100);
+    audio_queue[tail][1] = (int16_t)(r * soft_volume / 100);
+    ++audio_count;
+}
+
+/* Linear resampling from sample_rate to device_rate, continuous across calls. */
+static void write_frames(const int16_t *samples, unsigned frames, int n64_order) {
+    if (!pcm || !device_rate) return;
+    q2_audio_service();
+    const uint32_t step = (uint32_t)(((uint64_t)sample_rate << 16) / device_rate);
+    for (unsigned i = 0; i < frames; ++i) {
         /* N64 audio buffers hold each stereo pair right channel first in memory
          * (16-bit words swapped by the 32-bit RDRAM layout). */
-        for (unsigned i = 0; i < count; ++i) {
-            int l = samples[2 * i + 1], r = samples[2 * i];
-            audio_queue[tail + i][0] = (int16_t)(l * soft_volume / 100);
-            audio_queue[tail + i][1] = (int16_t)(r * soft_volume / 100);
+        const int l = n64_order ? samples[2 * i + 1] : samples[2 * i];
+        const int r = n64_order ? samples[2 * i] : samples[2 * i + 1];
+        while (resample_pos < 65536) {
+            const int f = (int)resample_pos;
+            queue_frame(resample_prev[0] + (((l - resample_prev[0]) * f) >> 16),
+                        resample_prev[1] + (((r - resample_prev[1]) * f) >> 16));
+            resample_pos += step;
         }
-        samples += 2 * count;
-        audio_count += count;
-        frames -= count;
-        tail = 0;
+        resample_pos -= 65536;
+        resample_prev[0] = l;
+        resample_prev[1] = r;
     }
     q2_audio_service();
 }
+
+void q2_audio_write(const int16_t *samples, unsigned frames) { write_frames(samples, frames, 1); }
+void q2_audio_write_lr(const int16_t *samples, unsigned frames) { write_frames(samples, frames, 0); }
 
 /* ---- display ---------------------------------------------------------- */
 uint32_t *q2_canvas(void) { return canvas; }
@@ -204,7 +222,9 @@ static void rotate_frame(uint32_t *page, int pitch, const uint32_t *pixels) {
             for (int x = left; x < right; ++x) {
                 uint32_t *dest = page + x * pitch + Q2_HEIGHT - 1 - top;
                 const uint32_t *src = pixels + top * Q2_WIDTH + x;
-                for (int y = 0; y < tile && top + y < Q2_HEIGHT; ++y) dest[-y] = src[y * Q2_WIDTH];
+                /* The X2000's display controller reads the top byte as alpha: 0 shows black.
+                 * Pocket Boy's and Q2-PSXEmu's pixels all carry 0xff there; ours get it here. */
+                for (int y = 0; y < tile && top + y < Q2_HEIGHT; ++y) dest[-y] = src[y * Q2_WIDTH] | 0xff000000u;
             }
         }
     }
@@ -230,13 +250,30 @@ static void dump_frame(void) {
     fclose(f);
 }
 
+/* Page flips, for the log (q2_present_stats): how many, how many failed and why, the slowest. */
+static unsigned pans, pan_failures, last_pan_errno, slowest_pan_us;
+
 void q2_present(void) {
     ++frame_number;
     if (headless) { dump_frame(); return; }
     uint32_t *page = map + back * stride;
     rotate_frame(page, stride, canvas);
     video.yoffset = (unsigned)back;
+    const uint64_t before = q2_clock_ns();
     if (!ioctl(fb, FBIOPAN_DISPLAY, &video)) back = back ? 0 : Q2_WIDTH;
+    else { ++pan_failures; last_pan_errno = (unsigned)errno; }
+    const unsigned us = (unsigned)((q2_clock_ns() - before) / 1000);
+    if (us > slowest_pan_us) slowest_pan_us = us;
+    ++pans;
+}
+
+void q2_present_stats(char *out, unsigned size) {
+    struct fb_var_screeninfo now;
+    int shown = -1;
+    if (fb >= 0 && !ioctl(fb, FBIOGET_VSCREENINFO, &now)) shown = (int)now.yoffset;
+    snprintf(out, size, "presents %u, flips failed %u (errno %u), slowest flip %u us, page shown %d, next %d",
+             pans, pan_failures, last_pan_errno, slowest_pan_us, shown, back);
+    slowest_pan_us = 0;
 }
 
 /* ---- input ------------------------------------------------------------ */
@@ -342,6 +379,9 @@ int q2_platform_open(const char *app_id, const char *device, const char *volume)
                     fixed.line_length, fixed.smem_len);
             return 0;
         }
+        fprintf(stderr, "[q2-n64] panel %ux%u, virtual %ux%u, offset %u, %u bpp (r %u g %u b %u), line %u, memory %u, page %d first\n",
+                video.xres, video.yres, video.xres_virtual, video.yres_virtual, video.yoffset, video.bits_per_pixel,
+                video.red.offset, video.green.offset, video.blue.offset, fixed.line_length, fixed.smem_len, back);
         map_size = fixed.smem_len;
         map = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
         if (map == MAP_FAILED) { fprintf(stderr, "mmap of /dev/fb0 failed: %s\n", strerror(errno)); map = NULL; return 0; }

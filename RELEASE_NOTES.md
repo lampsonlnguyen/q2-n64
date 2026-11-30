@@ -1,4 +1,10 @@
-N64 0.4.2 for Q2 Pod. This is an early emulator release.
+N64 0.4.3 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.3:
+
+- **The picture shows on the Q2.** The Q2's display controller reads each pixel's top byte as alpha, and 0 shows black: only the covers (drawn opaque) appeared, while the intro, game titles, menus and the games themselves were black, though games were running at full speed. Every pixel sent to the panel is now opaque, as Pocket Boy and Q2-PSXEmu do.
+- **Game sound on the Q2.** The audio device now runs at a standard rate (48 kHz, else 44.1 or 32 kHz) and each game's own rate is resampled to it; the Q2 refuses rates such as Mario Kart 64's 26,807 Hz. The intro's left and right channels are no longer swapped.
+- The log records the panel's layout at startup, and with each game heartbeat how many frames went to the screen and how long the slowest page flip took.
 
 New in 0.4.2:
 

@@ -100,9 +100,9 @@ bool Q2_PlayIntro(const char *path)
 			{
 				const uint64_t now = q2_clock_ns();
 				const size_t want = std::min<size_t>(h.audio_frames, (size_t)((now - start + 150000000ull) * h.audio_rate / 1000000000ull));
-				const size_t room = 8192 - q2_audio_queued();
+				const size_t room = q2_audio_room();
 				const size_t n = std::min(want > audio_sent ? want - audio_sent : 0, room);
-				if (n) { q2_audio_write(audio.data() + audio_sent * 2, (unsigned)n); audio_sent += n; }
+				if (n) { q2_audio_write_lr(audio.data() + audio_sent * 2, (unsigned)n); audio_sent += n; }
 				q2_audio_service();
 			}
 			if (Skipped()) { done = true; break; }
@@ -118,9 +118,9 @@ bool Q2_PlayIntro(const char *path)
 		while (audio_sent < h.audio_frames || q2_audio_queued())
 		{
 			if (Skipped()) break;
-			const size_t room = 8192 - q2_audio_queued();
+			const size_t room = q2_audio_room();
 			const size_t n = std::min(h.audio_frames - audio_sent, room);
-			if (n) { q2_audio_write(audio.data() + audio_sent * 2, (unsigned)n); audio_sent += n; }
+			if (n) { q2_audio_write_lr(audio.data() + audio_sent * 2, (unsigned)n); audio_sent += n; }
 			q2_audio_service();
 			q2_wait(q2_clock_ns() + 10000000ull);
 			if (!q2_audio_queued() && audio_sent >= h.audio_frames) break;

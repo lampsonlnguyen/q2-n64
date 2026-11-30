@@ -176,6 +176,7 @@ Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N6
 - Display, ALSA and input code after [Pocket Boy](https://github.com/SlayTheEarth/q2-boy) (`src/platform.c`), whose font masks (Liberation Sans, SIL OFL) are reused; Cover Flow's covers (`src/SysQ2/cover.c`) are Pocket Boy's `src/cover.c`, with the libjpeg 7 headers it uses (`src/SysQ2/jpeg7`, IJG licence).
 - The controller feed is [Q2 Devices](https://github.com/DiamondBond/q2-devices)' `/tmp/q2-devices.pad` protocol.
 - `src/SysQ2/crt-q2.c` is Diamond Bond's Q2 start-up code (GPL-2.0-or-later), via q2-pico8.
+- Opaque pixels for the Q2's display controller (its top byte is alpha) as in Pocket Boy and [Q2-PSXEmu](https://github.com/Carbon-66/Q2-PSXEmu).
 - Drawing in 16-row bands on both cores follows [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube)'s software renderer.
 
 ## Licence
