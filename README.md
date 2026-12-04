@@ -6,12 +6,14 @@ The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the
 
 The archive includes no ROMs.
 
+On the Q2, the shared game library is `/mnt/mmc/ROMs/n64`; saves, states, covers and settings remain in `/mnt/mmc/q2-n64`. Legacy standalone and EmuHub files are imported on first launch without replacing existing destination files; originals are retained. Host testing still honors `Q2N64_DATA`. EmuHub must stop moving the persistent directory into its installation tree before the coordinated rollout.
+
 > **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec, and *Super Mario 64* plays: title, intro, the castle grounds, pause, save states and EEPROM saves. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet; the [speed estimate](#speed) below comes from counting the MIPS instructions the player runs. Turn on **Show speed** in the menu to see the real thing. Expect graphics glitches.
 
 ## Install
 
 1. Download `n64.zip` from Releases and unzip it at the card's root. It holds one hidden folder, `.n64`.
-2. Copy your ROMs (`.z64`, `.n64` or `.v64`) into `q2-n64/ROMs` on the card. The folder is created the first time N64 runs, or you can make it yourself.
+2. Copy your ROMs (`.z64`, `.n64` or `.v64`) into `ROMs/n64` on the card. The folder is created the first time N64 runs, or you can make it yourself.
 3. Open **Library → Games → N64**.
 
 N64 needs Q2 Pod's **Devices** app for controllers. The App Store installs it with N64 (`needs=devices`).
@@ -64,7 +66,7 @@ play; tap a side cover to go to it. **List** at the top right (or a controller's
 to a plain list and back; the choice is remembered.
 
 For a game's cover, put a `.png`, `.jpg` or `.jpeg` with the ROM's name beside it, for
-example `Super Mario 64.png` beside `Super Mario 64.z64` in `q2-n64/ROMs`, or in
+example `Super Mario 64.png` beside `Super Mario 64.z64` in `ROMs/n64`, or in
 `q2-n64/Covers`. PNGs up to 1024 pixels a side and JPEGs up to 2048 are read (8 MB at most),
 resized once and kept in `q2-n64/.cover-cache`. A game without one shows a plain cartridge.
 
