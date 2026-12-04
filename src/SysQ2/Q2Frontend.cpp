@@ -72,6 +72,88 @@ uint64_t NowMs() { return q2_clock_ns() / 1000000ull; }
 // ---- paths and settings -----------------------------------------------------------
 fs::path gAppDir, gDataDir, gRomDir, gStateDir;
 
+// Copy missing regular files only; keep originals as recovery backups.
+bool ImportTree(const fs::path &src, const fs::path &dst)
+{
+	if (src == dst) return true;
+	std::error_code ec;
+	auto status = fs::symlink_status(src, ec);
+	if (status.type() == fs::file_type::not_found) return true;
+	if (ec || !fs::is_directory(status)) return false;
+	fs::create_directories(dst, ec);
+	if (ec) return false;
+	bool ok = true;
+	for (auto it = fs::directory_iterator(src, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+	{
+		const auto target = dst / it->path().filename();
+		if (it->path().filename().string().size() >= 11 &&
+		    it->path().filename().string().substr(it->path().filename().string().size() - 11) == ".import-tmp") continue;
+		std::error_code e;
+		auto kind = it->symlink_status(e);
+		if (e) { ok = false; continue; }
+		if (fs::is_directory(kind)) { if (!ImportTree(it->path(), target)) ok = false; continue; }
+		if (!fs::is_regular_file(kind)) continue;
+		auto existing = fs::symlink_status(target, e);
+		if (existing.type() != fs::file_type::not_found) {
+			if (e || !fs::is_regular_file(existing)) ok = false;
+			continue;
+		}
+		e.clear();
+		auto tmp = target; tmp += ".import-tmp";
+		fs::copy_file(it->path(), tmp, fs::copy_options::overwrite_existing, e);
+		if (!e) {
+			auto size = fs::file_size(tmp, e);
+			if (!e && size != fs::file_size(it->path(), e)) e = std::make_error_code(std::errc::io_error);
+		}
+		if (!e) {
+			FILE *f = fopen(tmp.c_str(), "rb+");
+			if (!f) e = std::make_error_code(std::errc::io_error);
+			else { if (fsync(fileno(f))) e = std::make_error_code(std::errc::io_error); fclose(f); }
+		}
+		if (!e && !fs::exists(target, e) && !e) fs::rename(tmp, target, e);
+		if (e) ok = false;
+		std::error_code cleanup;
+		fs::remove(tmp, cleanup);
+	}
+	return ok && !ec;
+}
+
+bool ImportSettings(const fs::path &src)
+{
+	std::error_code ec;
+	if (src == gDataDir || fs::exists(gDataDir / "settings.ini", ec)) return !ec;
+	auto file = src / "settings.ini";
+	auto status = fs::symlink_status(file, ec);
+	if (status.type() == fs::file_type::not_found) return true;
+	if (ec || !fs::is_regular_file(status)) return false;
+	auto tmp = gDataDir / ".settings-import-tmp";
+	fs::copy_file(file, tmp, fs::copy_options::overwrite_existing, ec);
+	if (!ec) fs::rename(tmp, gDataDir / "settings.ini", ec);
+	return !ec;
+}
+
+void ImportDeviceData(const fs::path &legacyOverride)
+{
+	const auto marker = gDataDir / ".shared-roms-imported";
+	std::error_code ec;
+	if (fs::exists(marker, ec)) return;
+	bool ok = true;
+	for (const auto &root : {gDataDir, gAppDir, fs::path("/mnt/mmc/.n64"),
+	                         fs::path("/mnt/mmc/.emuhub/emus/n64"), legacyOverride})
+	{
+		if (root.empty()) continue;
+		for (const char *name : {"ROMs", "Roms"})
+			if (!ImportTree(root / name, gRomDir)) ok = false;
+		if (root == gDataDir) continue;
+		for (const char *name : {"SaveGames", "SaveStates", "Covers", ".cover-cache"})
+			if (!ImportTree(root / name, gDataDir / name)) ok = false;
+		if (!ImportSettings(root)) ok = false;
+	}
+	if (!ImportTree("/mnt/mmc/n64", gRomDir)) ok = false;
+	if (ok) { std::ofstream done(marker); done << "1\n"; }
+	else fprintf(stderr, "[q2-n64] legacy import incomplete; originals retained\n");
+}
+
 struct Settings
 {
 	int screen = 0;      // 0 original 1:1, 1 large (fit width)
@@ -747,7 +829,10 @@ std::vector<Rom> ScanRoms()
 {
 	std::vector<Rom> roms;
 	std::error_code ec;
-	for (const fs::path &dir : {gRomDir, gDataDir.parent_path() / "n64", gAppDir / "Roms", gAppDir / "ROMs"})
+	const std::vector<fs::path> dirs = gRomDir == "/mnt/mmc/ROMs/n64"
+		? std::vector<fs::path>{gRomDir}
+		: std::vector<fs::path>{gRomDir, gDataDir.parent_path() / "n64", gAppDir / "Roms", gAppDir / "ROMs"};
+	for (const fs::path &dir : dirs)
 	{
 		for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
 		{
@@ -839,7 +924,7 @@ fs::path RunRomList()
 			Text(CornerInset(8, 30, 6), 8, "N64", kText, 20);
 			TextCentred(kW / 2, 120, "No games yet", kText, 20);
 			TextCentred(kW / 2, 156, "Copy .z64, .n64 or .v64 ROMs to", kDim);
-			TextCentred(kW / 2, 176, "q2-n64/ROMs on the card.", kDim);
+			TextCentred(kW / 2, 176, "ROMs/n64 on the card.", kDim);
 			q2_present();
 			if (nav.back) return {};
 			q2_wait(q2_clock_ns() + 250000000ull);
@@ -1128,7 +1213,10 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	gAppDir = ExeDir();
-	if (const char *d = getenv("Q2N64_DATA")) gDataDir = d;
+	const char *overrideData = getenv("Q2N64_DATA");
+	const bool onCard = gAppDir.string().rfind("/mnt/mmc/", 0) == 0;
+	if (onCard) gDataDir = "/mnt/mmc/q2-n64";
+	else if (overrideData && *overrideData) gDataDir = overrideData;
 	else
 	{
 		// Installed as <card>/.n64/q2-n64: data lives in <card>/q2-n64.
@@ -1160,7 +1248,7 @@ int main(int argc, char **argv)
 		printf("[q2-n64] %s, version %s, uid %d, exe %s\n", when, Q2N64_VERSION, (int)getuid(), gAppDir.c_str());
 		for (int i = 1; i < argc; ++i) printf("[q2-n64] arg %d: %s\n", i, argv[i]);
 	}
-	gRomDir = gDataDir / "ROMs";
+	gRomDir = onCard ? fs::path("/mnt/mmc/ROMs/n64") : gDataDir / "ROMs";
 	gStateDir = gDataDir / "SaveStates";
 	std::error_code ec;
 	fs::create_directories(gRomDir, ec);
@@ -1169,6 +1257,7 @@ int main(int argc, char **argv)
 	fs::create_directories(gDataDir / "Languages", ec);   // Daedalus' Translate_Init lists it
 	InstallDataFiles();
 	fs::create_directories(gDataDir / "Covers", ec);
+	if (onCard) ImportDeviceData(overrideData ? fs::path(overrideData) : fs::path());
 	cover_cache_open(gDataDir.c_str());
 	if (chdir(gDataDir.c_str()) != 0) perror("chdir");
 
