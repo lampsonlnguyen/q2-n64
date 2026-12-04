@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cat VERSION)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION"; exit 1; }
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || { echo "Invalid VERSION"; exit 1; }
           tag="v$version"
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             [[ "$GITHUB_REF_NAME" == "$tag" ]] || { echo "Tag does not match VERSION"; exit 1; }
@@ -141,4 +141,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
-        run: gh release create "$TAG" dist/n64.zip --target "$GITHUB_SHA" --title "N64 $TAG" --notes-file RELEASE_NOTES.md
+        run: |
+          flags=()
+          if [[ "$TAG" == *-beta.* ]]; then flags=(--prerelease); fi
+          gh release create "$TAG" dist/n64.zip --target "$GITHUB_SHA" --title "N64 $TAG" --notes-file RELEASE_NOTES.md "${flags[@]}"
