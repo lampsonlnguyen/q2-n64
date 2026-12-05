@@ -151,7 +151,7 @@ void ImportDeviceData(const fs::path &legacyOverride)
 			if (!ImportTree(root / name, gDataDir / name)) ok = false;
 		if (!ImportSettings(root)) ok = false;
 	}
-	if (!ImportTree("/mnt/mmc/n64", gRomDir)) ok = false;
+	if (!ImportTree("/mnt/mmc/.emuhub/n64", gRomDir)) ok = false;
 	if (ok) { std::ofstream done(marker); done << "1\n"; }
 	else fprintf(stderr, "[q2-n64] legacy import incomplete; originals retained\n");
 }
@@ -843,7 +843,7 @@ std::vector<Rom> ScanRoms()
 {
 	std::vector<Rom> roms;
 	std::error_code ec;
-	const std::vector<fs::path> dirs = gRomDir == "/mnt/mmc/ROMs/n64"
+	const std::vector<fs::path> dirs = gRomDir == "/mnt/mmc/.emuhub/ROMs/n64"
 		? std::vector<fs::path>{gRomDir}
 		: std::vector<fs::path>{gRomDir, gDataDir.parent_path() / "n64", gAppDir / "Roms", gAppDir / "ROMs"};
 	for (const fs::path &dir : dirs)
@@ -1891,7 +1891,7 @@ int main(int argc, char **argv)
 	gAppDir = ExeDir();
 	const char *overrideData = getenv("Q2N64_DATA");
 	const bool onCard = gAppDir.string().rfind("/mnt/mmc/", 0) == 0;
-	if (onCard) gDataDir = "/mnt/mmc/q2-n64";
+	if (onCard) gDataDir = "/mnt/mmc/.emuhub/q2-n64";
 	else if (overrideData && *overrideData) gDataDir = overrideData;
 	else
 	{
@@ -1924,7 +1924,7 @@ int main(int argc, char **argv)
 		printf("[q2-n64] %s, version %s, uid %d, exe %s\n", when, Q2N64_VERSION, (int)getuid(), gAppDir.c_str());
 		for (int i = 1; i < argc; ++i) printf("[q2-n64] arg %d: %s\n", i, argv[i]);
 	}
-	gRomDir = onCard ? fs::path("/mnt/mmc/ROMs/n64") : gDataDir / "ROMs";
+	gRomDir = onCard ? fs::path("/mnt/mmc/.emuhub/ROMs/n64") : gDataDir / "ROMs";
 	gStateDir = gDataDir / "SaveStates";
 	std::error_code ec;
 	fs::create_directories(gRomDir, ec);
