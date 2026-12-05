@@ -86,6 +86,13 @@ by `tools/make-slot-scene.py` (the console cut out, the badge's logo blanked, th
 the place for each label). A `slot.q2s` in `.emuhub/q2-n64` on the card is used instead, to try another;
 without either, a drawn console is used.
 
+### Your own title picture
+
+The title bar shows **N64** in text. To put a picture of your own there instead, copy a PNG
+(with a transparent background, as the bar is grey) or a JPEG to `q2-n64/title.png` (or
+`title.jpg`) on the card. It is scaled to fit 36 pixels high and 150 wide, and read with the
+covers' reader, so the same size limits apply. Nothing of the kind ships with the app.
+
 ## Menu
 
 The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, or touch pick a row; Centre or Play/Pause chooses it; Return, MENU or B closes the menu.
@@ -195,6 +202,7 @@ Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N6
 ## Credits
 
 - [DaedalusX64](https://github.com/DaedalusX64/daedalus) by StrmnNrmn and the DaedalusX64 team (GPL-2.0-or-later).
+- The look (a grey title bar with its round button and four stripes, a bar of control hints, Exo 2) after Carbon-66's [PSX Emu](https://github.com/Carbon-66/Q2-PSXEmu), in the N64's colours: the console's charcoal, the controller's grey, its A button's blue, C buttons' yellow, B green and Start red. The face is [Exo 2](https://fonts.google.com/specimen/Exo+2) (SIL OFL 1.1, `fonts/OFL-Exo2.txt`), rendered into `src/SysQ2/font.h` by `tools/font.py`; the icon is drawn by `tools/icon.py`.
 - Display, ALSA and input code after [Pocket Boy](https://github.com/SlayTheEarth/q2-boy) (`src/platform.c`), whose font masks (Liberation Sans, SIL OFL) are reused; Cover Flow's covers (`src/SysQ2/cover.c`) are Pocket Boy's `src/cover.c`, with the libjpeg 7 headers it uses (`src/SysQ2/jpeg7`, IJG licence).
 - The controller feed is [Q2 Devices](https://github.com/DiamondBond/q2-devices)' `/tmp/q2-devices.pad` protocol.
 - `src/SysQ2/crt-q2.c` is Diamond Bond's Q2 start-up code (GPL-2.0-or-later), via q2-pico8.

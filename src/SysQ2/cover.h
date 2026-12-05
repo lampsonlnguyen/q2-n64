@@ -38,6 +38,9 @@ bool cover_image(const char *directory, const char *fallback, const char *name,
 /* Where Cover Flow draws the selected cover (distance 0), as shown (dressed), in the 375x320 view. */
 void cover_centre_rect(const char *directory, const char *fallback, const char *name,
                        int *x, int *y, int *width, int *height);
+/* Any picture through the covers' reader and its card cache: a PNG or JPEG at path, its largest
+ * side made COVER_SIZE, into pixels (COVER_SIZE * COVER_SIZE, ARGB). The title bar's image. */
+bool cover_read_image(const char *path, uint32_t *pixels, unsigned *width, unsigned *height);
 
 #ifdef __cplusplus
 }

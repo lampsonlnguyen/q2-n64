@@ -21,6 +21,9 @@ cp src/SysQ2/FONT-LICENSE "$stage/licenses/Liberation-Fonts.txt"
 [ -f intro/intro.q2v ] && cp intro/intro.q2v "$stage/intro.q2v"
 # The cartridge-insert scene (tools/make-slot-scene.py); without it the console is drawn.
 [ -f art/slot.q2s ] && cp art/slot.q2s "$stage/slot.q2s"
+# The app's icon (tools/icon.py), where Q2 Pod shows card apps' icons.
+cp art/icon.png art/icon-40.png "$stage/"
+cp fonts/OFL-Exo2.txt "$stage/licenses/Exo2-OFL.txt"
 rm -f dist/n64.zip
 (cd "$pkg" && zip -qrX ../n64.zip .n64)
 ls -l dist/n64.zip

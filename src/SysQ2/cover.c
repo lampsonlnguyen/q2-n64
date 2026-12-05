@@ -616,3 +616,18 @@ void cover_centre_rect(const char *directory, const char *fallback, const char *
     *x = (int)(WIDTH / 2.0f - cover->width * 0.5f);
     *y = horizon - *height * COVER_HORIZON / 100;
 }
+
+bool cover_read_image(const char *path, uint32_t *pixels, unsigned *width, unsigned *height) {
+    const char *dot = strrchr(path, '.');
+    bool is_png = dot && (!strcmp(dot, ".png") || !strcmp(dot, ".PNG"));
+    Cover *cover = calloc(1, sizeof *cover);
+    if (!cover) return false;
+    bool ok = read_cover(path, cover, is_png);
+    if (ok) {
+        *width = cover->width;
+        *height = cover->height;
+        memcpy(pixels, cover->pixels, (size_t)cover->width * cover->height * sizeof *pixels);
+    }
+    free(cover);
+    return ok;
+}

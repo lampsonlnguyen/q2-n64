@@ -49,9 +49,15 @@ extern bool gFrameskipActive;
 
 namespace
 {
-// ---- colours (flat, dark, like Q2 Pod's own lists) ----------------------------------
-const u32 kBackground = 0x0b0b0d, kPanel = 0x1c1c20, kText = 0xf2f2f2, kDim = 0x8c8c94;
-const u32 kAccent = 0x3a7bd5, kAccentText = 0xffffff, kOverlay = 0x2a2a30, kOverlayOn = 0x3a7bd5;
+// ---- colours: the N64's own, as Carbon-66's PSX Emu takes the PlayStation's ---------------
+// The console's charcoal for the screens, the controller's grey for the title bar, its A button's
+// blue for the chosen row, its C buttons' yellow for titles, and its Start red, C yellow, B green
+// and A blue for the four stripes at the bars' ends.
+const u32 kBackground = 0x1b1c20, kPanel = 0x2c2d33, kText = 0xf0f0f3, kDim = 0x9a9ca6;
+const u32 kAccent = 0x1f47b8, kAccentText = 0xffffff, kOverlay = 0x2a2a30, kOverlayOn = 0x1f47b8;
+const u32 kN64Bar = 0x8f9096, kN64BarInk = 0x1c1d22, kN64BarLine = 0x5c5d63, kN64Foot = 0x141518;
+const u32 kN64Body = 0x2d2e34, kN64BodyLow = 0x17181b, kN64Yellow = 0xf3c300;
+const u32 kN64Stripes[4] = {0xe02424, 0xf3c300, 0x129a43, 0x1f47b8};
 const u32 kCYellow = 0xe6b422;
 
 
@@ -273,10 +279,10 @@ void DrawGlyph(int x, int y, const unsigned char (&mask)[H][S], u32 ink, int rig
 	}
 }
 
-// size 16 or 20. Returns the text width.
+// size 16, 20 or 24 (titles). Returns the text width.
 int TextWidth(const char *s, int size)
 {
-	const unsigned char *adv = size >= 20 ? advance_20 : advance;
+	const unsigned char *adv = size >= 24 ? advance_24 : size >= 20 ? advance_20 : advance;
 	int w = 0;
 	for (; *s; ++s) w += adv[GlyphIndex((unsigned char)*s)];
 	return w;
@@ -287,9 +293,10 @@ void Text(int x, int y, const char *s, u32 ink, int size = 16, int right = kW)
 	for (; *s; ++s)
 	{
 		int g = GlyphIndex((unsigned char)*s);
-		int adv = size >= 20 ? advance_20[g] : advance[g];
+		int adv = size >= 24 ? advance_24[g] : size >= 20 ? advance_20[g] : advance[g];
 		if (x + adv > right) break;
-		if (size >= 20) DrawGlyph(x, y, glyphs_20[g], ink, right);
+		if (size >= 24) DrawGlyph(x, y, glyphs_24[g], ink, right);
+		else if (size >= 20) DrawGlyph(x, y, glyphs_20[g], ink, right);
 		else DrawGlyph(x, y, glyphs[g], ink, right);
 		x += adv;
 	}
@@ -298,6 +305,131 @@ void Text(int x, int y, const char *s, u32 ink, int size = 16, int right = kW)
 void TextCentred(int cx, int y, const char *s, u32 ink, int size = 16)
 {
 	Text(cx - TextWidth(s, size) / 2, y, s, ink, size);
+}
+
+// ---- the N64 frame (after PSX Emu's: github.com/Carbon-66/Q2-PSXEmu, src/ui.c) -------------
+// A grey title bar (a round button inside the top-left curve, the title, a count, the stripes),
+// the charcoal screen, and a dark bar of hints at the foot (a control's mark, then what it does).
+const int kBarTop = 46, kBarBot = 286, kBtnX = 54, kBtnY = 28, kBtnR = 13, kHintX = 54;
+
+void Stripes(int y, int h)
+{
+	for (int i = 0; i < 4; ++i) FillRect(296 + i * 13, y, 13, h, kN64Stripes[i]);
+}
+
+// A line w px thick from (x0, y0) to (x1, y1).
+void Line(int x0, int y0, int x1, int y1, int w, u32 c)
+{
+	const int n = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+	for (int i = 0; i <= n; ++i)
+		FillRect(x0 + (x1 - x0) * i / std::max(1, n) - w / 2, y0 + (y1 - y0) * i / std::max(1, n) - w / 2, w, w, c);
+}
+
+enum { ICON_EXIT, ICON_BACK };
+void BarButton(int icon)
+{
+	FillCircle(kBtnX, kBtnY - 5, kBtnR, kN64BarInk);
+	const int cy = kBtnY - 5;
+	if (icon == ICON_EXIT)
+	{
+		Line(kBtnX - 5, cy - 5, kBtnX + 5, cy + 5, 2, kN64Bar);
+		Line(kBtnX - 5, cy + 5, kBtnX + 5, cy - 5, 2, kN64Bar);
+	}
+	else
+	{
+		Line(kBtnX - 5, cy, kBtnX + 5, cy, 2, kN64Bar);
+		Line(kBtnX - 5, cy, kBtnX, cy - 5, 2, kN64Bar);
+		Line(kBtnX - 5, cy, kBtnX, cy + 5, 2, kN64Bar);
+	}
+}
+
+bool HitsBarButton(int x, int y)
+{
+	const int dx = x - kBtnX, dy = y - (kBtnY - 5);
+	return dx * dx + dy * dy <= (kBtnR + 8) * (kBtnR + 8);
+}
+
+// The owner's title picture: q2-n64/title.png (or .jpg) on the card, drawn in the title bar in
+// place of the app's name, as tall as the bar allows and no wider than the room beside the count.
+// None of it ships with the app.
+std::vector<u32> gTitlePic;
+int gTitleW, gTitleH;
+
+void LoadTitlePicture()
+{
+	for (const char *name : {"title.png", "title.PNG", "title.jpg", "title.jpeg", "title.JPG"})
+	{
+		const fs::path path = gDataDir / name;
+		std::error_code ec;
+		if (!fs::is_regular_file(path, ec)) continue;
+		std::vector<u32> src(COVER_SIZE * COVER_SIZE);
+		unsigned w = 0, h = 0;
+		if (!cover_read_image(path.c_str(), src.data(), &w, &h) || !w || !h)
+		{
+			printf("[q2-n64] title picture %s couldn't be read\n", path.c_str());
+			continue;
+		}
+		// Fit 36 px high and 150 wide, averaging the pixels each one covers (alpha-weighted).
+		const float scale = std::min({36.0f / h, 150.0f / w, 1.0f});
+		gTitleW = std::max(1, (int)lroundf(w * scale)), gTitleH = std::max(1, (int)lroundf(h * scale));
+		gTitlePic.assign(gTitleW * gTitleH, 0);
+		for (int y = 0; y < gTitleH; ++y)
+			for (int x = 0; x < gTitleW; ++x)
+			{
+				const int x0 = x * (int)w / gTitleW, x1 = std::max(x0 + 1, (x + 1) * (int)w / gTitleW);
+				const int y0 = y * (int)h / gTitleH, y1 = std::max(y0 + 1, (y + 1) * (int)h / gTitleH);
+				unsigned r = 0, g = 0, b = 0, a = 0, n = 0;
+				for (int sy = y0; sy < y1; ++sy)
+					for (int sx = x0; sx < x1; ++sx)
+					{
+						const u32 c = src[sy * w + sx];
+						const unsigned ca = c >> 24;
+						r += (c >> 16 & 255) * ca, g += (c >> 8 & 255) * ca, b += (c & 255) * ca, a += ca, ++n;
+					}
+				gTitlePic[y * gTitleW + x] = a ? (a / n) << 24 | (r / a) << 16 | (g / a) << 8 | (b / a) : 0;
+			}
+		printf("[q2-n64] title picture %s, %dx%d\n", path.c_str(), gTitleW, gTitleH);
+		return;
+	}
+}
+
+void DrawFrame(const char *title, const char *right, int icon = ICON_EXIT)
+{
+	for (int y = kBarTop; y < kBarBot; ++y) FillRect(0, y, kW, 1, Mix(kN64Body, kN64BodyLow, (y - kBarTop) * 256 / (kBarBot - kBarTop)));
+	FillRect(0, 0, kW, kBarTop, kN64Bar);
+	FillRect(0, kBarTop, kW, 2, kN64BarLine);
+	Stripes(0, kBarTop);
+	BarButton(icon);
+	if (!gTitlePic.empty())
+	{
+		const int ty = (kBarTop - gTitleH) / 2;
+		for (int y = 0; y < gTitleH; ++y)
+			for (int x = 0; x < gTitleW; ++x)
+			{
+				const u32 c = gTitlePic[y * gTitleW + x];
+				const unsigned a = (c >> 24) + (c >> 31);
+				if (a) gCanvas[(ty + y) * kW + 82 + x] = Mix(gCanvas[(ty + y) * kW + 82 + x], c & 0xffffff, a);
+			}
+	}
+	else Text(82, (kBarTop - 17) / 2 - 5 + 1, title, kN64BarInk, 24, 288 - (right ? TextWidth(right, 16) + 8 : 0));
+	if (right) Text(288 - TextWidth(right, 16), (kBarTop - 11) / 2 - 3, right, kN64BarInk, 16);
+	FillRect(0, kBarBot, kW, kH - kBarBot, kN64Foot);
+	Stripes(kBarBot, kH - kBarBot);
+}
+
+enum { MARK_CENTRE, MARK_WHEEL, MARK_PLAY, MARK_VIEW };
+// One hint in the foot bar at x; returns where the next one goes.
+int Hint(int x, int mark, const char *what)
+{
+	const int y = kBarBot + (kH - kBarBot) / 2 - 3, ink = 0xe6e6ea;
+	if (mark == MARK_CENTRE) FillCircle(x + 8, y, 7, ink);
+	if (mark == MARK_WHEEL) { FillCircle(x + 8, y, 8, ink); FillCircle(x + 8, y, 5, kN64Foot); }
+	if (mark == MARK_PLAY)
+		for (int i = 0; i < 14; ++i) FillRect(x + 3 + i, y - 7 + i / 2, 1, 14 - i, ink);
+	if (mark == MARK_VIEW)
+		for (int i = 0; i < 3; ++i) FillRect(x + 1, y - 6 + i * 5, 15, 3, ink);
+	Text(x + 21, y - 9, what, ink, 16);
+	return x + 21 + TextWidth(what, 16) + 12;
 }
 
 // ---- input -----------------------------------------------------------------------
@@ -720,7 +852,7 @@ int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, 
 {
 	const int row_h = 34;
 	const int title_x = std::max(16, CornerInset(top, top + 22, 8));
-	Text(title_x, top, Fit(title, 20, kW - 2 * title_x).c_str(), kText, 20);
+	Text(title_x, top, Fit(title, 20, kW - 2 * title_x).c_str(), kN64Yellow, 20);
 	const int list_top = top + 32;
 	const int visible = std::max(1, (bottom - list_top) / row_h);
 	if (selected < *scroll) *scroll = selected;
@@ -891,9 +1023,7 @@ fs::path RunRomList()
 	bool dragging = false, was_touching = false;
 	int prefetched = 0;
 	constexpr uint64_t kFlowNs = 170000000ull;
-	// The List / Covers button and the title, in from the top corners' curves.
-	const int kToggleW = 66, kToggleH = 28, kToggleY = 8;
-	const int kToggleX = kW - CornerInset(kToggleY, kToggleY + kToggleH) - kToggleW;
+	int view_x0 = 0, view_x1 = 0;   // the foot bar's List / Covers hint, a tap there switches
 	ClearInput();
 	q2_audio_reset();
 	auto go_to = [&](int index) {
@@ -912,7 +1042,7 @@ fs::path RunRomList()
 		if (gSettings.view == 0 && !roms.empty())
 		{
 			if (gIn.touching && !was_touching) { drag_origin = pos; dragging = false; anim_start = 0; }
-			if (gIn.touching && (dragging || std::abs(gIn.tx - gIn.tx0) > 10) && gIn.ty0 > 40)
+			if (gIn.touching && (dragging || std::abs(gIn.tx - gIn.tx0) > 10) && gIn.ty0 > kBarTop && gIn.ty0 < kBarBot)
 			{
 				dragging = true;
 				pos = std::clamp(drag_origin - (float)(gIn.tx - gIn.tx0) / COVER_DRAG_PIXELS, -0.4f,
@@ -921,8 +1051,9 @@ fs::path RunRomList()
 		}
 		was_touching = gIn.touching;
 		Nav nav = TakeNav();
-		const bool toggle_hit = nav.tap && nav.tap_x >= kToggleX && nav.tap_x < kToggleX + kToggleW &&
-		                        nav.tap_y >= kToggleY && nav.tap_y < kToggleY + kToggleH;
+		const bool toggle_hit = nav.tap && nav.tap_y >= kBarBot && nav.tap_x >= view_x0 && nav.tap_x < view_x1;
+		if (nav.tap && HitsBarButton(nav.tap_x, nav.tap_y)) return {};   // the bar's X leaves
+		if (nav.tap && (gIn.ty0 < kBarTop || gIn.ty0 >= kBarBot) && !toggle_hit) nav.tap = false;   // the bars aren't the list
 		if (toggle_hit || nav.x)
 		{
 			gSettings.view ^= 1;
@@ -932,13 +1063,13 @@ fs::path RunRomList()
 			nav.tap = false;
 		}
 
-		FillRect(0, 0, kW, kH, kBackground);
 		if (roms.empty())
 		{
-			Text(CornerInset(8, 30, 6), 8, "N64", kText, 20);
-			TextCentred(kW / 2, 120, "No games yet", kText, 20);
-			TextCentred(kW / 2, 156, "Copy .z64, .n64 or .v64 ROMs to", kDim);
-			TextCentred(kW / 2, 176, "ROMs/n64 on the card.", kDim);
+			DrawFrame("N64", "0 / 0");
+			Hint(kHintX, MARK_CENTRE, "Look again");
+			Text(40, 74, "No games yet.", kN64Yellow, 20);
+			static const char *const lines[] = {"Copy your own .z64, .n64 or", ".v64 ROMs to ROMs/n64 on the", "card, then press Centre."};
+			for (int i = 0; i < 3; ++i) Text(40, 110 + i * 26, lines[i], kText, 16);
 			q2_present();
 			if (nav.back) return {};
 			q2_wait(q2_clock_ns() + 250000000ull);
@@ -947,17 +1078,34 @@ fs::path RunRomList()
 		}
 
 		const char *toggle_label = gSettings.view == 0 ? "List" : "Covers";
+		char count[32];
+		snprintf(count, sizeof count, "%d / %zu", selected + 1, roms.size());
+		DrawFrame("N64", count);
+		{
+			int x = Hint(kHintX, MARK_CENTRE, "Play");
+			x = Hint(x, MARK_WHEEL, "Browse");
+			view_x0 = x - 4;
+			view_x1 = Hint(x, MARK_VIEW, toggle_label);
+		}
 		bool launch = false;
 		uint64_t next = q2_clock_ns() + 250000000ull;
 		if (gSettings.view == 1)
 		{
 			if (nav.step) selected = std::clamp(selected + nav.step, 0, (int)roms.size() - 1);
-			std::vector<MenuRow> rows;
-			rows.reserve(roms.size());
-			for (const Rom &r : roms) rows.push_back({r.name, ""});
-			int hit = DrawList("N64", rows, selected, &scroll, 8, kH - 22, nav.tap ? nav.tap_x : -1, nav.tap_y, nav.tap);
-			TextCentred(kW / 2, kH - 20, PadPresent() ? "Controller connected" : "Centre plays  -  hold Return to leave", kDim);
-			if (hit >= 0) { selected = hit; launch = true; }
+			// The plain list, as PSX Emu's: rows on the charcoal, the chosen one in the A button's blue.
+			const int row_h = 27, list_y = kBarTop + 8, visible = (kBarBot - 4 - list_y) / row_h;
+			if (selected < scroll) scroll = selected;
+			if (selected >= scroll + visible) scroll = selected - visible + 1;
+			scroll = std::clamp(scroll, 0, std::max(0, (int)roms.size() - visible));
+			int hit = -1;
+			for (int r = 0; r < visible && scroll + r < (int)roms.size(); ++r)
+			{
+				const int i = scroll + r, y = list_y + r * row_h;
+				if (i == selected) FillRect(14, y, kW - 28, row_h - 2, kAccent);
+				Text(24, y + 1, Fit(roms[i].name, 20, kW - 48).c_str(), i == selected ? kAccentText : kText, 20);
+				if (nav.tap && nav.tap_y >= y && nav.tap_y < y + row_h) hit = i;
+			}
+			if (hit >= 0) { if (hit == selected) launch = true; else selected = hit; }
 			pos = anim_from = (float)selected;
 			next = q2_clock_ns() + 33000000ull;
 		}
@@ -1019,11 +1167,7 @@ fs::path RunRomList()
 				cover_draw(canvas, roms[i].path.parent_path().c_str(), covers.c_str(), roms[i].path.filename().c_str(),
 				           i - pos, 0);
 			}
-			TextCentred(kW / 2, 254, Fit(roms[mid].name, 20, kW - 24).c_str(), kText, 20);
-			char count[32];
-			snprintf(count, sizeof count, "%d of %zu", mid + 1, roms.size());
-			TextCentred(kW / 2, 284, count, kDim);
-			Text(CornerInset(8, 30, 6), 8, "N64", kText, 20);
+			TextCentred(kW / 2, 252, Fit(roms[mid].name, 20, kW - 40).c_str(), kText, 20);
 			if (anim_start || dragging) next = now + 16000000ull;
 			else if (prefetched < 8)
 			{
@@ -1035,8 +1179,6 @@ fs::path RunRomList()
 				next = now + 1000000ull;
 			}
 		}
-		FillRound(kToggleX, kToggleY, kToggleW, kToggleH, 8, kPanel);
-		TextCentred(kToggleX + kToggleW / 2, kToggleY + 6, toggle_label, kText);
 		q2_present();
 
 		if (nav.back) return {};
@@ -1714,9 +1856,9 @@ void PlayCartridgeInsert(const fs::path &rom, bool from_cover)
 
 void ShowMessage(const char *title, const char *line)
 {
-	FillRect(0, 0, kW, kH, kBackground);
-	TextCentred(kW / 2, 120, title, kText, 20);
-	if (line) TextCentred(kW / 2, 156, line, kDim);
+	DrawFrame("N64", nullptr);
+	TextCentred(kW / 2, 130, title, kN64Yellow, 20);
+	if (line) TextCentred(kW / 2, 164, Fit(line, 16, kW - 60).c_str(), kText);
 	q2_present();
 }
 
@@ -1954,6 +2096,7 @@ int main(int argc, char **argv)
 	pthread_create(&monitor, nullptr, MonitorThread, nullptr);
 	gCanvas = q2_canvas();
 	LoadSettings();
+	LoadTitlePicture();
 	// Cover Flow shows each game as its cartridge, the cover as its label (menu: Cartridge insert).
 	if (gSettings.insert && !getenv("Q2N64_PLAINCOVERS")) { cover_set_dresser(DressAsCart); gCartFlow = true; }
 	// The owner's boot intro, if there is one (tools/make-intro.py): q2-n64/intro.q2v on
