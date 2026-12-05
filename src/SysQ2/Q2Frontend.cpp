@@ -351,15 +351,18 @@ bool HitsBarButton(int x, int y)
 
 // The owner's title picture: q2-n64/title.png (or .jpg) on the card, drawn in the title bar in
 // place of the app's name, as tall as the bar allows and no wider than the room beside the count.
-// None of it ships with the app.
+// The packaged default is installed into the data directory on first launch.
 std::vector<u32> gTitlePic;
 int gTitleW, gTitleH;
 
 void LoadTitlePicture()
 {
+	std::vector<fs::path> paths;
 	for (const char *name : {"title.png", "title.PNG", "title.jpg", "title.jpeg", "title.JPG"})
+		paths.push_back(gDataDir / name);
+	paths.push_back(gAppDir / "title.png");
+	for (const fs::path &path : paths)
 	{
-		const fs::path path = gDataDir / name;
 		std::error_code ec;
 		if (!fs::is_regular_file(path, ec)) continue;
 		std::vector<u32> src(COVER_SIZE * COVER_SIZE);
@@ -1943,6 +1946,19 @@ void InstallDataFiles()
 		    fs::last_write_time(dst, ec) >= fs::last_write_time(src, ec))
 			continue;
 		fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+	}
+	// Some installers extract only the app folder. Seed the shared title without replacing
+	// a user-supplied PNG or JPEG; the bundled image also serves as a read-only fallback.
+	for (const char *name : {"title.png", "title.PNG", "title.jpg", "title.jpeg", "title.JPG"})
+	{
+		ec.clear();
+		if (fs::exists(gDataDir / name, ec) || ec) return;
+	}
+	ec.clear();
+	if (fs::is_regular_file(gAppDir / "title.png", ec))
+	{
+		fs::copy_file(gAppDir / "title.png", gDataDir / "title.png", fs::copy_options::none, ec);
+		if (ec) printf("[q2-n64] could not install default title: %s\n", ec.message().c_str());
 	}
 }
 } // namespace

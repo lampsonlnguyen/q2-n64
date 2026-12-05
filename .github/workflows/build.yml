@@ -76,9 +76,15 @@ jobs:
         run: |
           python3 - <<'PY'
           import stat, zipfile
+          from pathlib import Path
           with zipfile.ZipFile('dist/n64.zip') as z:
               assert z.testzip() is None, 'Corrupt ZIP'
-              assert all(n.startswith('.n64/') for n in z.namelist()), 'Unexpected archive layout'
+              shared_title = '.emuhub/q2-n64/title.png'
+              assert all(n.startswith('.n64/') or n in ('.emuhub/', '.emuhub/q2-n64/', shared_title) for n in z.namelist()), 'Unexpected archive layout'
+              title = Path('art/title.png').read_bytes()
+              assert title.startswith(b'\x89PNG\r\n\x1a\n'), 'Invalid title PNG'
+              for name in ('.n64/title.png', shared_title):
+                  assert z.read(name) == title, f'Incorrect packaged title: {name}'
               for name in ('.n64/q2app', '.n64/q2-n64', '.n64/roms.ini'):
                   assert z.getinfo(name).file_size > 0, name
               assert z.getinfo('.n64/q2-n64').external_attr >> 16 & stat.S_IXUSR, 'q2-n64 is not executable'
