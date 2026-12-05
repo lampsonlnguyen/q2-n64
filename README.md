@@ -117,7 +117,9 @@ In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `.emuhub/q2-n64/
 The player can open with a short video of your own: put `intro.q2v` in `.emuhub/q2-n64` on the card
 and it plays, with sound, each time the player starts. It fills the screen: the picture is scaled
 up until it covers all of it and the overhang is cropped, so a 16:9 clip loses about a quarter of
-its width at each side (keep what matters in the middle). Any button, tap or controller press
+its width at each side (keep what matters in the middle). `--crop-x N` moves the crop N pixels of
+the stored picture right (or left, negative): the intro here uses `--crop-x 14`, which keeps
+its whole wordmark on screen. Any button, tap or controller press
 skips it; delete the file to turn it off. A build tree can also carry one: `intro/intro.q2v`
 is packed into `n64.zip` (as `.n64/intro.q2v`) when it's there, and is played when the card
 has none of its own. To make one from any video

@@ -21,7 +21,8 @@ struct Header
 	char magic[4];
 	uint16_t width, height, fps_num, fps_den;
 	uint32_t frames, audio_rate;
-	uint16_t channels, reserved;
+	uint16_t channels;
+	int16_t crop_x;   // where the crop sits: source pixels right (+) or left (-) of the middle
 	uint32_t audio_frames;
 };
 static_assert(sizeof(Header) == 28, "packed layout");
@@ -66,7 +67,8 @@ bool Q2_PlayIntro(const char *path)
 	std::fill(canvas, canvas + kViewW * kViewH, 0u);
 	// Filling the screen: the picture scaled up until it covers the 375x320 view, its middle
 	// kept and what overhangs cropped (a 16:9 clip loses its sides, a 4:3 one a little top and
-	// bottom), sampled bilinearly. Q2N64_INTRO_FIT=1 shows it whole instead, black around it.
+	// bottom), sampled bilinearly; the clip can move the crop sideways (crop_x). Q2N64_INTRO_FIT=1
+	// shows it whole instead, black around it.
 	const bool fit = getenv("Q2N64_INTRO_FIT") != nullptr;
 	const float scale = fit ? std::min((float)kViewW / h.width, (float)kViewH / h.height)
 	                        : std::max((float)kViewW / h.width, (float)kViewH / h.height);
@@ -74,9 +76,13 @@ bool Q2_PlayIntro(const char *path)
 	const int ox = (kViewW - out_w) / 2, oy = (kViewH - out_h) / 2;
 	// Per output column and row: the two source pixels either side and the weight of the second.
 	struct Tap { uint16_t a, b; uint16_t w; };
-	auto taps = [&](int n, int src_n) {
+	// The crop's place across: the middle, moved by the clip's crop_x (make-intro.py --crop-x), kept
+	// inside the picture.
+	const float slack = std::max(0.0f, (h.width * scale - out_w) / 2 / scale);   // source px either way
+	const float shift = fit ? 0.0f : std::clamp((float)h.crop_x, -slack, slack);
+	auto taps = [&](int n, int src_n, float moved) {
 		std::vector<Tap> t(n);
-		const float left = (n - src_n * scale) / 2;   // where the scaled picture starts: < 0 when cropped
+		const float left = (n - src_n * scale) / 2 - moved * scale;   // where the scaled picture starts: < 0 when cropped
 		for (int i = 0; i < n; ++i)
 		{
 			const float s = (i + 0.5f - left) / scale - 0.5f;
@@ -86,7 +92,7 @@ bool Q2_PlayIntro(const char *path)
 		}
 		return t;
 	};
-	const std::vector<Tap> cols = taps(out_w, h.width), rows = taps(out_h, h.height);
+	const std::vector<Tap> cols = taps(out_w, h.width, shift), rows = taps(out_h, h.height, 0);
 	std::vector<uint32_t> rgb(pixels);
 
 	if (!audio.empty()) q2_audio_set_rate(h.audio_rate);

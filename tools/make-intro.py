@@ -10,7 +10,7 @@ stays still costs almost nothing. The sound becomes 16-bit stereo PCM.
 
 File layout (little-endian):
   "Q2V1", u16 width, u16 height, u16 fps_num, u16 fps_den, u32 frames,
-  u32 audio_rate, u16 channels (2), u16 reserved, u32 audio_frames,
+  u32 audio_rate, u16 channels (2), i16 crop_x, u32 audio_frames,
   audio_frames * 4 bytes of PCM, then per frame: u32 size, zlib(RGB565 XOR previous).
 """
 import argparse
@@ -36,6 +36,9 @@ def main():
     ap.add_argument('output')
     ap.add_argument('--fps', type=int, default=30, help='frame rate to store (default 30)')
     ap.add_argument('--rate', type=int, default=32000, help='audio sample rate (default 32000)')
+    ap.add_argument('--crop-x', type=int, default=0,
+                    help='the player fills the screen and crops what overhangs: move the crop this many '
+                         'pixels of the stored picture right (+) or left (-) of the middle')
     a = ap.parse_args()
 
     sw, sh = probe(a.input)
@@ -53,7 +56,7 @@ def main():
 
     with open(a.output, 'wb') as f:
         f.write(b'Q2V1')
-        f.write(struct.pack('<HHHHIIHHI', w, h, a.fps, 1, frames, a.rate, 2, 0, len(audio) // 4))
+        f.write(struct.pack('<HHHHIIHhI', w, h, a.fps, 1, frames, a.rate, 2, a.crop_x, len(audio) // 4))
         f.write(audio[:len(audio) // 4 * 4])
         prev = bytes(frame_bytes)
         total = 0
