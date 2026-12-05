@@ -14,7 +14,7 @@ On the Q2, the shared game library is `/mnt/mmc/.emuhub/ROMs/n64`; saves, states
 
 ## Install
 
-1. Download `n64.zip` from Releases and unzip it at the card's root. It holds one hidden folder, `.n64`.
+1. Download `n64.zip` from Releases and unzip it at the card's root. It holds the app in `.n64` and the default title in `.emuhub/q2-n64/title.png`. Extracting manually over an existing installation may replace that title; back it up if customized.
 2. Copy your ROMs (`.z64`, `.n64` or `.v64`) into `.emuhub/ROMs/n64` on the card. The folder is created the first time N64 runs, or you can make it yourself.
 3. Open **Library → Games → N64**.
 
@@ -88,10 +88,11 @@ without either, a drawn console is used.
 
 ### Your own title picture
 
-The title bar shows **N64** in text. To put a picture of your own there instead, copy a PNG
-(with a transparent background, as the bar is grey) or a JPEG to `.emuhub/q2-n64/title.png` (or
-`title.jpg`) on the card. It is scaled to fit 36 pixels high and 150 wide, and read with the
-covers' reader, so the same size limits apply. Nothing of the kind ships with the app.
+Every build packages `art/title.png` as `.emuhub/q2-n64/title.png` and `.n64/title.png`.
+If an app installer extracts only the app folder, N64 copies the bundled title to its shared data
+folder on first launch, provided no custom title exists. To customize it, replace
+`.emuhub/q2-n64/title.png` or remove it and supply `title.jpg`. The picture is scaled to fit
+36 pixels high and 150 wide, using the covers' reader and the same size limits.
 
 ## Menu
 
