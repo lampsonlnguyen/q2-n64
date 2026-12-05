@@ -85,7 +85,10 @@ static bool png_available(void) {
 typedef struct {
     char name[256];
     unsigned width, height, age;
-    uint32_t pixels[COVER_SIZE * COVER_SIZE];
+    bool art; /* false: the plain cartridge drawn for a game without artwork */
+    uint32_t pixels[COVER_SIZE * COVER_SIZE]; /* what Cover Flow shows (dressed, if a dresser is set) */
+    unsigned art_width, art_height;
+    uint32_t art_pixels[COVER_SIZE * COVER_SIZE]; /* the artwork as read */
 } Cover;
 
 typedef struct {
@@ -414,6 +417,13 @@ static void cartridge_icon(Cover *cover) {
     }
 }
 
+static CoverDresser dresser;
+
+void cover_set_dresser(CoverDresser fn) {
+    dresser = fn;
+    cover_clear();
+}
+
 void cover_clear(void) {
     for (unsigned i = 0; i < CACHE_COUNT; ++i) covers[i].name[0] = 0;
     age = 0;
@@ -443,8 +453,17 @@ static const Cover *find_cover(const char *directory, const char *fallback, cons
     snprintf(oldest->name, sizeof oldest->name, "%s", name);
     oldest->age = ++age;
 
-    if (!artwork_in(directory, name, oldest) && (!fallback || !artwork_in(fallback, name, oldest)))
-        cartridge_icon(oldest);
+    oldest->art = artwork_in(directory, name, oldest) || (fallback && artwork_in(fallback, name, oldest));
+    if (!oldest->art) cartridge_icon(oldest);
+    oldest->art_width = oldest->width;
+    oldest->art_height = oldest->height;
+    memcpy(oldest->art_pixels, oldest->pixels, sizeof oldest->pixels);
+    if (dresser) {
+        unsigned w = 0, h = 0;
+        dresser(oldest->art_pixels, oldest->art_width, oldest->art_height, oldest->art, name, oldest->pixels, &w, &h);
+        if (w && h && w <= COVER_SIZE && h <= COVER_SIZE) oldest->width = w, oldest->height = h;
+        else memcpy(oldest->pixels, oldest->art_pixels, sizeof oldest->pixels);
+    }
     return oldest;
 }
 
@@ -576,4 +595,24 @@ void cover_draw(uint32_t *canvas, const char *directory, const char *fallback, c
             *pixel = composite(color, *pixel, fade * opacity / 256);
         }
     }
+}
+
+bool cover_image(const char *directory, const char *fallback, const char *name,
+                 const uint32_t **pixels, unsigned *width, unsigned *height) {
+    const Cover *cover = find_cover(directory, fallback, name);
+    *pixels = cover->art_pixels;
+    *width = cover->art_width;
+    *height = cover->art_height;
+    return cover->art;
+}
+
+void cover_centre_rect(const char *directory, const char *fallback, const char *name,
+                       int *x, int *y, int *width, int *height) {
+    const Cover *cover = find_cover(directory, fallback, name);
+    /* cover_pose(0) seen straight on: unscaled, centred, standing on the shared horizon. */
+    int horizon = COVER_TOP + COVER_SIZE * COVER_HORIZON / 100;
+    *width = (int)cover->width;
+    *height = (int)cover->height;
+    *x = (int)(WIDTH / 2.0f - cover->width * 0.5f);
+    *y = horizon - *height * COVER_HORIZON / 100;
 }

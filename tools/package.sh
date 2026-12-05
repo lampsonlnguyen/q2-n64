@@ -19,6 +19,8 @@ cp "$dsrc/copying.txt" "$stage/licenses/DaedalusX64-COPYING.txt"
 cp src/SysQ2/FONT-LICENSE "$stage/licenses/Liberation-Fonts.txt"
 # The owner's boot intro, if this tree has one (see README, Boot intro).
 [ -f intro/intro.q2v ] && cp intro/intro.q2v "$stage/intro.q2v"
+# The cartridge-insert scene (tools/make-slot-scene.py); without it the console is drawn.
+[ -f art/slot.q2s ] && cp art/slot.q2s "$stage/slot.q2s"
 rm -f dist/n64.zip
 (cd "$pkg" && zip -qrX ../n64.zip .n64)
 ls -l dist/n64.zip

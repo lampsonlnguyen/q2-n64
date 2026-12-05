@@ -16,6 +16,13 @@ extern "C" {
 #define COVER_REACH 3.5f
 
 void cover_clear(void);
+/* What Cover Flow shows for a game: given its artwork as read (art false: none, the pixels a
+ * plain cartridge), fill out (COVER_SIZE square at most) and its size; a size of 0 shows the
+ * artwork as it is. Setting it clears the covers held. Used to show each game as a cartridge
+ * with its cover as the label. cover_image still gives the artwork. */
+typedef void (*CoverDresser)(const uint32_t *art, unsigned width, unsigned height, bool has_art,
+                             const char *name, uint32_t *out, unsigned *out_width, unsigned *out_height);
+void cover_set_dresser(CoverDresser fn);
 void cover_cache_open(const char *data_dir);
 void cover_cache_clear(void);
 void cover_prefetch(const char *directory, const char *fallback, const char *name);
@@ -24,6 +31,13 @@ void cover_draw(uint32_t *canvas, const char *directory, const char *fallback, c
 bool cover_hit(const char *directory, const char *fallback, const char *name, float distance, int x, int y);
 bool cover_badge_position(const char *directory, const char *fallback, const char *name,
                           float distance, int size, int *x, int *y);
+/* The decoded artwork (at most COVER_SIZE square, ARGB), undressed. Returns false when the game
+ * has none and pixels is the plain cartridge drawing. */
+bool cover_image(const char *directory, const char *fallback, const char *name,
+                 const uint32_t **pixels, unsigned *width, unsigned *height);
+/* Where Cover Flow draws the selected cover (distance 0), as shown (dressed), in the 375x320 view. */
+void cover_centre_rect(const char *directory, const char *fallback, const char *name,
+                       int *x, int *y, int *width, int *height);
 
 #ifdef __cplusplus
 }

@@ -59,16 +59,30 @@ The picture sits at the top of the screen with touch controls below it. The Q2 r
 
 ## Choosing a game
 
-Games are shown in **Cover Flow**, as in Pocket Boy and Q2 Pod's own Cover Flow. Turn the
-wheel (clockwise moves right), press Previous/Next, swipe, or use a controller's D-pad or
-left stick to move through them; press Centre, Play/Pause or A, or tap the middle cover, to
-play; tap a side cover to go to it. **List** at the top right (or a controller's X) switches
-to a plain list and back; the choice is remembered.
+Games are shown in **Cover Flow** as N64 cartridges, after [slot.](https://slot-cfw.fyi): each
+game is a Game Pak with its cover as the label (a game without one gets a label with its name).
+Turn the wheel (clockwise moves right), press Previous/Next, swipe, or use a controller's D-pad
+or left stick to move through them; press Centre, Play/Pause or A, or tap the middle cartridge,
+to play; tap a side cartridge to go to it. **List** at the top right (or a controller's X)
+switches to a plain list and back; the choice is remembered.
+
+When you pick a game, its cartridge lifts out of Cover Flow, the console appears, and the
+cartridge drops into its slot with a clunk; the power light comes on and the game loads. The
+backdrop takes the Q2 Pod theme's colours (its background, Light Mode's paper, and its accent
+as a glow behind the console), and the game's name is written in the theme's text colours.
+Press any key, tap, or press a controller button to skip to the end; **Cartridge insert** in
+the menu turns the animation off and shows plain covers in Cover Flow.
 
 For a game's cover, put a `.png`, `.jpg` or `.jpeg` with the ROM's name beside it, for
 example `Super Mario 64.png` beside `Super Mario 64.z64` in `ROMs/n64`, or in
 `q2-n64/Covers`. PNGs up to 1024 pixels a side and JPEGs up to 2048 are read (8 MB at most),
-resized once and kept in `q2-n64/.cover-cache`. A game without one shows a plain cartridge.
+resized once and kept in `q2-n64/.cover-cache`. The label shows the top of the cover, where box
+art carries its title.
+
+The console and cartridge come from `.n64/slot.q2s`, made from a rendered clip of the console
+by `tools/make-slot-scene.py` (the console cut out, the badge's logo blanked, the cartridge with
+the place for each label). A `slot.q2s` in `q2-n64` on the card is used instead, to try another;
+without either, a drawn console is used.
 
 ## Menu
 
@@ -82,6 +96,7 @@ The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, 
 - **Texture filter**: Sharp (point sampling, faster) or Smooth (bilinear where the game asks for it, as on a real N64). Sharp makes textures seen up close blocky; Smooth costs about 60% more drawing.
 - **Wheel**: C-left/C-right, or steering the stick.
 - **Show speed**: frames drawn per second and emulation speed (100% is a real N64) in the top corner.
+- **Cartridge insert**: On (default) or Off: Cover Flow of cartridges and the insert animation before a game starts, or plain covers and no animation.
 - **CPU**: Dynarec (fast, the default) or Interpreter (much slower; for when a game won't run with the dynarec). Takes effect from the next game you start.
 - **Quit game**: back to the game list.
 

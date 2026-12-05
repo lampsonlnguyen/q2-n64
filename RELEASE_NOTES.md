@@ -1,4 +1,10 @@
-N64 0.4.7 for Q2 Pod. This is an early emulator release.
+N64 0.4.9 for Q2 Pod. This is an early emulator release.
+
+New in 0.4.9:
+
+- **Cartridges, after slot.** Cover Flow shows each game as an N64 Game Pak with its cover as the label (a game without one gets a label with its name).
+- **Cartridge insert.** Picking a game lifts its cartridge out of Cover Flow and drops it into the console with a clunk; the power light comes on and the game loads. Press any key, tap or press a controller button to skip it; **Cartridge insert** in the in-game menu turns it off (and shows plain covers again).
+- **In your theme's colours.** The backdrop behind the console takes the Q2 Pod theme's background (Light Mode's paper too) with its accent as a glow, and the game's name its text colours.
 
 New in 0.4.7:
 

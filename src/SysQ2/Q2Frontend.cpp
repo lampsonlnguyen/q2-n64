@@ -35,6 +35,8 @@
 #include <unistd.h>
 #include <ctime>
 #include <vector>
+#include <iterator>
+#include <zlib.h>
 
 #include "SysQ2/font.h"
 
@@ -166,6 +168,7 @@ struct Settings
 	int show_speed = 0;  // 1: frames drawn per second and emulation speed in a corner
 	int view = 0;        // game list: 0 Cover Flow, 1 list
 	int cpu = 0;         // 0: dynarec (fast), 1: interpreter (slow, for testing)
+	int insert = 1;      // 1: the cartridge-insert animation before a game starts
 	std::string last_rom;
 } gSettings;
 
@@ -186,6 +189,7 @@ void LoadSettings()
 		else if (k == "filter") gSettings.filter = std::clamp(n, 0, 1);
 		else if (k == "view") gSettings.view = std::clamp(n, 0, 1);
 		else if (k == "cpu") gSettings.cpu = std::clamp(n, 0, 1);
+		else if (k == "insert") gSettings.insert = std::clamp(n, 0, 1);
 		else if (k == "frameskip") gSettings.frameskip = std::clamp(n, 0, 4);
 		else if (k == "slot") gSettings.slot = std::clamp(n, 0, 9);
 		else if (k == "wheel") gSettings.wheel = std::clamp(n, 0, 1);
@@ -201,7 +205,7 @@ void SaveSettings()
 {
 	std::ofstream out(gDataDir / "settings.ini", std::ios::trunc);
 	out << "screen=" << gSettings.screen << "\nfilter=" << gSettings.filter << "\nframeskip=" << gSettings.frameskip
-	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\ndrawing=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nview=" << gSettings.view << "\ncpu=" << gSettings.cpu << "\nlast=" << gSettings.last_rom << "\n";
+	    << "\nslot=" << gSettings.slot << "\nwheel=" << gSettings.wheel << "\nresolution=" << gSettings.resolution << "\ndrawing=" << gSettings.threads << "\nspeed=" << gSettings.show_speed << "\nview=" << gSettings.view << "\ncpu=" << gSettings.cpu << "\ninsert=" << gSettings.insert << "\nlast=" << gSettings.last_rom << "\n";
 }
 
 void ApplySettings()
@@ -746,13 +750,17 @@ int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, 
 	return hit;
 }
 
+extern bool gCartFlow;
+void DressAsCart(const uint32_t *art, unsigned w, unsigned h, bool has_art, const char *name, uint32_t *out,
+                 unsigned *ow, unsigned *oh);
+
 const char *kFrameskipNames[] = {"Off", "Auto", "Auto x2", "1 of 2", "2 of 3"};
 
 // The in-game menu. Returns false when the player quits the game.
 bool RunGameMenuLoop()
 {
 	q2_audio_reset();
-	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_SHOWSPEED, R_CPU, R_QUIT, R_COUNT };
+	enum { R_RESUME, R_SAVE, R_LOAD, R_SLOT, R_SPEED, R_RES, R_THREADS, R_SCREEN, R_FILTER, R_WHEEL, R_SHOWSPEED, R_INSERT, R_CPU, R_QUIT, R_COUNT };
 	int selected = 0, scroll = 0;
 	std::vector<u32> frozen(gCanvas, gCanvas + kW * kH);
 	std::string status;
@@ -781,6 +789,7 @@ bool RunGameMenuLoop()
 		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
 		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
 		rows[R_SHOWSPEED] = {"Show speed", gSettings.show_speed ? "On" : "Off"};
+		rows[R_INSERT] = {"Cartridge insert", gSettings.insert ? "On" : "Off"};
 		rows[R_CPU] = {"CPU", std::string(gSettings.cpu ? "Interpreter" : "Dynarec") +
 		                          ((gSettings.cpu == 1) == !gDynarecEnabled ? "" : " (next game)")};
 		rows[R_QUIT] = {"Quit game", ""};
@@ -815,6 +824,11 @@ bool RunGameMenuLoop()
 		case R_FILTER: gSettings.filter ^= 1; ApplySettings(); break;
 		case R_WHEEL: gSettings.wheel ^= 1; break;
 		case R_SHOWSPEED: gSettings.show_speed ^= 1; break;
+		case R_INSERT:
+			gSettings.insert ^= 1;
+			gCartFlow = gSettings.insert && !getenv("Q2N64_PLAINCOVERS");
+			cover_set_dresser(gCartFlow ? DressAsCart : nullptr);
+			break;
 		case R_CPU: gSettings.cpu ^= 1; break;
 		case R_QUIT: return false;
 		}
@@ -1034,6 +1048,668 @@ fs::path RunRomList()
 		}
 		q2_wait(next);
 	}
+}
+
+// ---- cartridge insert (after slot., slot-cfw.fyi) -----------------------------------
+// Before a game starts, its cover turns into an N64 cartridge with the artwork as its label,
+// drops into a console's slot with a clunk, and the power light comes on. Any key, a tap or a
+// controller button skips to the end; Settings (in-game menu) -> Cartridge insert turns it off.
+namespace slot
+{
+const int kCartW = 160, kCartH = 104;                       // the Game Pak, at 1:1: wider than tall
+const int kLabelX = 36, kLabelY = 7, kLabelW = 88, kLabelH = 72;
+const int kSlotY = 197;                                     // the top of the console's front, under the cartridge
+const int kHoverY = 40, kSeatedY = kSlotY - kLabelY - kLabelH - 5;   // cartridge top: before the drop, and seated
+const u32 kInk = 0x2c2931;   // the outlines, as in a flat drawing
+
+inline u32 Alpha(u32 c, unsigned a) { return (c & 0xffffff) | (u32)std::min(a, 255u) << 24; }
+inline u32 Blend(u32 under, u32 over, unsigned a) { return a >= 256 ? over : a == 0 ? under : Mix(under, over, a); }
+
+// An image sampled bilinearly at (u, v) in its own pixels; alpha in the top byte.
+u32 Sample(const u32 *px, int w, int h, float u, float v)
+{
+	u = std::clamp(u - 0.5f, 0.0f, (float)w - 1.001f);
+	v = std::clamp(v - 0.5f, 0.0f, (float)h - 1.001f);
+	const int x = (int)u, y = (int)v;
+	const unsigned fx = (unsigned)((u - x) * 256), fy = (unsigned)((v - y) * 256);
+	const int x1 = std::min(x + 1, w - 1), y1 = std::min(y + 1, h - 1);
+	auto lerp = [](u32 a, u32 b, unsigned f) {
+		const u32 ag = (a >> 8) & 0xff00ff, bg = (b >> 8) & 0xff00ff, ar = a & 0xff00ff, br = b & 0xff00ff;
+		return ((((ag * (256 - f) + bg * f) >> 8) & 0xff00ff) << 8) | (((ar * (256 - f) + br * f) >> 8) & 0xff00ff);
+	};
+	return lerp(lerp(px[y * w + x], px[y * w + x1], fx), lerp(px[y1 * w + x], px[y1 * w + x1], fx), fy);
+}
+
+// The label: the cover filling it (cropped, not squashed), or for a game without artwork its
+// name on a plain label.
+void MakeLabelFrom(std::vector<u32> &label, const u32 *px, unsigned w, unsigned h, bool art,
+                   const std::string &name, int kLabelW, int kLabelH)
+{
+	label.assign(kLabelW * kLabelH, 0xff000000u);
+	if (art && w && h)
+	{
+		const float scale = std::max((float)kLabelW / w, (float)kLabelH / h);
+		// Cropped towards the top, where box art carries its title, and that part shows above the slot.
+		const float ox = (w - kLabelW / scale) * 0.5f, oy = (h - kLabelH / scale) * 0.2f;
+		for (int y = 0; y < kLabelH; ++y)
+			for (int x = 0; x < kLabelW; ++x)
+			{
+				const u32 c = Sample(px, (int)w, (int)h, ox + (x + 0.5f) / scale, oy + (y + 0.5f) / scale);
+				label[y * kLabelW + x] = 0xff000000u | Blend(0xffffff, c, (c >> 24) + (c >> 31));   // see-through art on white
+			}
+	}
+	else
+	{
+		// No artwork: a dark label with the game's name, drawn with the list's font.
+		std::vector<u32> scratch(kW * kH);
+		u32 *saved = gCanvas;
+		gCanvas = scratch.data();
+		const int band = std::min(26, kLabelH * 3 / 10);   // the name sits high, in what shows above the slot
+		for (int y = 0; y < kLabelH; ++y) FillRect(0, y, kLabelW, 1, Mix(0x2f4470, 0x16203a, y * 256 / kLabelH));
+		FillRect(0, band, kLabelW, 2, 0xe6b422);
+		TextCentred(kLabelW / 2, band / 2 - 8, "N64", 0xe6b422, 16);
+		std::string first = Fit(name, 16, kLabelW - 8), second;
+		if (first != name)
+		{
+			// Two lines when it doesn't fit on one: break at the last space that fits.
+			size_t cut = first.size() > 3 ? name.rfind(' ', first.size() - 3) : std::string::npos;
+			if (cut != std::string::npos && cut > 0)
+			{
+				first = name.substr(0, cut);
+				second = Fit(name.substr(cut + 1), 16, kLabelW - 8);
+				first = Fit(first, 16, kLabelW - 8);
+			}
+		}
+		TextCentred(kLabelW / 2, band + 5, first.c_str(), kText, 16);
+		if (!second.empty()) TextCentred(kLabelW / 2, band + 23, second.c_str(), kText, 16);
+		for (int y = 0; y < kLabelH; ++y) memcpy(&label[y * kLabelW], &scratch[y * kW], kLabelW * sizeof(u32));
+		gCanvas = saved;
+		for (u32 &p : label) p |= 0xff000000u;
+	}
+	// A little gloss across the top, as a printed label catches the light.
+	for (int y = 0; y < kLabelH * 3 / 10; ++y)
+		for (int x = 0; x < kLabelW; ++x)
+			label[y * kLabelW + x] = 0xff000000u | Mix(label[y * kLabelW + x], 0xffffff, 22 - y * 22 / (kLabelH * 3 / 10));
+}
+
+void MakeLabel(std::vector<u32> &label, const fs::path &rom, int lw = slot::kLabelW, int lh = slot::kLabelH)
+{
+	const u32 *px;
+	unsigned w, h;
+	const std::string covers = (gDataDir / "Covers").string();
+	const bool art = cover_image(rom.parent_path().c_str(), covers.c_str(), rom.filename().c_str(), &px, &w, &h);
+	MakeLabelFrom(label, px, w, h, art, rom.stem().string(), lw, lh);
+}
+
+// The cartridge at 1:1, ARGB (0 alpha outside it), drawn flat like the console: a grey Game Pak
+// with round shoulders and a dark outline, plain side panels each with a lighter raised strip,
+// and the label set in the middle.
+void MakeCart(std::vector<u32> &cart, const std::vector<u32> &label)
+{
+	cart.assign(kCartW * kCartH, 0);
+	auto inside = [](int x, int y) {
+		if (x < 0 || y < 0 || x >= kCartW || y >= kCartH) return false;
+		const int r = 13;   // the shoulders; the foot is hidden in the console
+		if (y < r && (x < r || x >= kCartW - r))
+		{
+			const int dx = x < r ? r - x : x - (kCartW - 1 - r), dy = r - y;
+			return dx * dx + dy * dy <= r * r;
+		}
+		return true;
+	};
+	for (int y = 0; y < kCartH; ++y)
+		for (int x = 0; x < kCartW; ++x)
+		{
+			if (!inside(x, y)) continue;
+			u32 c = 0xb9babe;   // the panels
+			if (!inside(x - 3, y) || !inside(x + 3, y) || !inside(x, y - 3)) c = kInk;
+			else if ((x >= 9 && x < kLabelX - 7) || (x >= kLabelX + kLabelW + 7 && x < kCartW - 9))
+				c = y >= 9 ? 0xd3d4d8 : c;                           // the raised strips
+			if (c != kInk && (x == 8 || x == kLabelX - 7 || x == kLabelX + kLabelW + 6 || x == kCartW - 10) && y >= 9)
+				c = 0x8c8d92;                                         // their edges
+			cart[y * kCartW + x] = 0xff000000u | c;
+		}
+	for (int y = kLabelY - 2; y < kLabelY + kLabelH + 2; ++y)
+		for (int x = kLabelX - 2; x < kLabelX + kLabelW + 2; ++x)
+			cart[y * kCartW + x] = 0xff000000u | kInk;
+	for (int y = 0; y < kLabelH; ++y)
+		memcpy(&cart[(kLabelY + y) * kCartW + kLabelX], &label[y * kLabelW], kLabelW * sizeof(u32));
+}
+
+// An image drawn into the canvas at a (possibly scaled) rectangle, faded by alpha (0..256),
+// only above clip_y.
+void Blit(const u32 *px, int w, int h, float x, float y, float dw, float dh, unsigned alpha, int clip_y = kH)
+{
+	if (dw < 1 || dh < 1 || !alpha) return;
+	const int x0 = std::max(0, (int)floorf(x)), x1 = std::min(kW, (int)ceilf(x + dw));
+	const int y0 = std::max(0, (int)floorf(y)), y1 = std::min({kH, clip_y, (int)ceilf(y + dh)});
+	const bool exact = std::abs(dw - w) < 0.01f && std::abs(dh - h) < 0.01f;
+	for (int yy = y0; yy < y1; ++yy)
+	{
+		u32 *row = gCanvas + yy * kW;
+		const float v = (yy + 0.5f - y) * h / dh;
+		if (v < 0 || v >= h) continue;
+		for (int xx = x0; xx < x1; ++xx)
+		{
+			const float u = (xx + 0.5f - x) * w / dw;
+			if (u < 0 || u >= w) continue;
+			const u32 c = exact ? px[(int)v * w + (int)u] : Sample(px, w, h, u, v);
+			const unsigned a = ((c >> 24) + (c >> 31)) * alpha >> 8;
+			if (a) row[xx] = Blend(row[xx], c & 0xffffff, a);
+		}
+	}
+}
+
+// The console, after the N64 drawn flat and straight on (outlined, as in a sticker), in two
+// layers so the cartridge goes in between: the back (the dark top, rising in a mound behind the
+// cartridge) and the front (the purple-grey face, rising in a dome under the cartridge and so
+// hiding its foot; the glossy badge, left blank: no logo; four controller ports with their
+// player dots; the power light; the barrel legs at the corners; the line it stands on).
+// Everything moves down by dy; light (0..256) turns the power light on.
+const u32 kFace = 0x5f5866, kTop = 0x403e45;
+const int kBodyHalf = 158, kBase = 285;   // half the body's width; the bottom of the ground line
+
+inline float Smooth(float t) { t = std::clamp(t, 0.0f, 1.0f); return t * t * (3 - 2 * t); }
+// Outlines, relative to the slot line, at d pixels from the middle.
+float TopEdge(float d) { return -16 + 24 * Smooth((d - 58) / 74); }      // the dark top's far edge
+float FaceEdge(float d) { return 0 + 19 * Smooth((d - 70) / 42); }      // the front's top: the dome under the cartridge
+
+// The body's outline at x for rows from top to bottom, rounded at its outer ends.
+void BodyColumn(int x, int top, int bottom, u32 fill)
+{
+	if (top >= bottom) return;
+	for (int y = std::max(0, top); y < std::min(kH, bottom); ++y) gCanvas[y * kW + x] = y < top + 2 ? kInk : fill;
+}
+
+void DrawConsoleBack(int dy)
+{
+	const int cx = kW / 2, sy = kSlotY + dy;
+	FillCircle(cx, sy + 40, 152, 0x24252c, 160);   // a soft pool of light behind it
+	for (int x = cx - kBodyHalf; x < cx + kBodyHalf; ++x)
+	{
+		const float d = std::abs(x + 0.5f - cx);
+		int top = sy + (int)lroundf(TopEdge(d));
+		if (d > kBodyHalf - 12) top += 12 - (int)lroundf(sqrtf(std::max(0.0f, 144 - (d - kBodyHalf + 12) * (d - kBodyHalf + 12))));   // round ends
+		BodyColumn(x, top, sy + 40, kTop);
+		if (top + 2 < kH && top + 2 >= 0) gCanvas[(top + 2) * kW + x] = 0x55535b;   // light along its edge
+	}
+	for (int y = std::max(0, sy + 10); y < std::min(kH, sy + 40); ++y) { gCanvas[y * kW + cx - kBodyHalf] = kInk; gCanvas[y * kW + cx + kBodyHalf - 1] = kInk; }
+}
+
+// A controller port: an outlined light ring, and in it a grey half-disc (flat side up) with
+// three holes; its player's dots below.
+void Port(int cx, int cy, int player)
+{
+	FillCircle(cx, cy, 16, kInk);
+	FillCircle(cx, cy, 14, 0xc9c9ce);
+	FillCircle(cx, cy, 11, kInk);
+	FillCircle(cx, cy, 10, 0xe9e9ec);
+	for (int y = 0; y <= 8; ++y)
+	{
+		const int hw = (int)lroundf(8.5f * sqrtf(std::max(0.0f, 1 - (y / 8.5f) * (y / 8.5f))));
+		FillRect(cx - hw - 1, cy - 4 + y, 2 * hw + 2, 1, kInk);
+		if (y < 8) FillRect(cx - hw + 1, cy - 3 + y, std::max(0, 2 * hw - 2), 1, 0x8e8b94);
+	}
+	for (int i = -1; i <= 1; ++i) FillCircle(cx + i * 4, cy - 1, 1, 0xf2f2f4);
+	for (int i = 0; i < player; ++i) FillCircle(cx - (player - 1) * 3 + i * 6, cy + 21, 1, kInk);
+}
+
+// A barrel leg: outlined, a little narrower at its foot, an oval top showing its inside, a lit
+// band down the left, two rings round it.
+void Leg(int cx, int top, int bottom)
+{
+	const int rim = 32, foot = 27;
+	auto half = [&](int y) { return foot + (rim - foot) * (bottom - y) / std::max(1, bottom - top); };
+	for (int y = top; y <= bottom + 4; ++y)
+	{
+		const int yy = std::min(y, bottom);
+		int hw = half(yy) + 2;
+		if (y > bottom) hw = (int)lroundf((half(bottom) + 2) * sqrtf(std::max(0.0f, 1 - ((y - bottom) / 4.5f) * ((y - bottom) / 4.5f))));
+		FillRect(cx - hw, y, 2 * hw, 1, kInk);
+	}
+	for (int y = top; y <= bottom + 2; ++y)
+	{
+		const int yy = std::min(y, bottom);
+		int hw = half(yy);
+		if (y > bottom) hw = (int)lroundf(hw * sqrtf(std::max(0.0f, 1 - ((y - bottom) / 3.0f) * ((y - bottom) / 3.0f))));
+		FillRect(cx - hw, y, 2 * hw, 1, kFace);
+		FillRect(cx - hw + 6, y, 7, 1, 0x6e6775);
+		FillRect(cx + hw - 8, y, 5, 1, 0x534c59);
+	}
+	// Rings near the foot, curving with it.
+	for (int ring : {bottom - 18, bottom - 8})
+		for (int x = -half(ring); x < half(ring); ++x)
+		{
+			const int sag = (int)lroundf(3 * sqrtf(std::max(0.0f, 1 - (float)(x * x) / (half(ring) * half(ring)))));
+			FillRect(cx + x, ring + sag, 1, 2, kInk);
+		}
+	// The oval top: rim, then the inside.
+	for (int y = -7; y <= 7; ++y)
+	{
+		const float t = y / 7.5f;
+		const int hw = (int)lroundf((rim + 2) * sqrtf(std::max(0.0f, 1 - t * t)));
+		FillRect(cx - hw, top + y, 2 * hw, 1, kInk);
+		const int iw = (int)lroundf(rim * sqrtf(std::max(0.0f, 1 - (y / 5.5f) * (y / 5.5f))));
+		if (std::abs(y) <= 5) FillRect(cx - iw, top + y, 2 * iw, 1, y < 0 ? 0x7c7583 : 0x6b6472);
+	}
+}
+
+void DrawConsoleFront(int dy, unsigned light)
+{
+	const int cx = kW / 2, sy = kSlotY + dy, bottom = kBase - 7 + dy;
+	// The line it stands on.
+	FillRound(cx - 172, bottom + 2, 344, 5, 2, 0x47475a);
+	// The face, column by column: the dome under the cartridge, the halftone, darker at the foot.
+	for (int x = cx - kBodyHalf; x < cx + kBodyHalf; ++x)
+	{
+		const float d = std::abs(x + 0.5f - cx);
+		const int top = sy + (int)lroundf(FaceEdge(d));
+		for (int y = std::max(0, top); y < std::min(kH, bottom); ++y)
+		{
+			u32 c = kFace;
+			if (y < top + 2 || d > kBodyHalf - 2 || y >= bottom - 2) c = kInk;
+			else if (y >= bottom - 12) c = 0x554e5c;                                           // the foot band
+			else if (y % 3 == 0 && ((x + (y / 3 & 1) * 2) & 3) == 0) c = 0x524b58;             // halftone
+			gCanvas[y * kW + x] = c;
+		}
+	}
+	FillRect(cx - kBodyHalf, bottom - 13, 2 * kBodyHalf, 2, kInk);   // the groove above the foot
+	// The badge: a dark glossy window, round at the corners, a little narrower at the bottom.
+	const int bt = sy + 6, bh = 38;
+	for (int y = 0; y < bh; ++y)
+	{
+		const int r = 9;
+		int hw = 33 - y * 5 / bh;
+		const int dy0 = y < r ? r - y : y >= bh - r ? y - (bh - 1 - r) : 0;
+		if (dy0) hw -= r - (int)lroundf(sqrtf((float)(r * r - dy0 * dy0)));
+		FillRect(cx - hw - 2, bt + y, 2 * hw + 4, 1, kInk);
+		if (y >= 2 && y < bh - 2) FillRect(cx - hw, bt + y, 2 * hw, 1, 0x2d2a33);
+	}
+	for (int y = 5; y < 30; ++y)   // the gloss: a curved highlight down the left
+	{
+		const int x = cx - 27 + (int)lroundf(4 * sinf((y - 5) / 25.0f * (float)M_PI));
+		FillRect(x, bt + y, 3, 1, 0x4d4955);
+	}
+	// Four ports, two either side of the badge, with their player dots.
+	Port(cx - 90, sy + 48, 1);
+	Port(cx - 53, sy + 48, 2);
+	Port(cx + 53, sy + 48, 3);
+	Port(cx + 90, sy + 48, 4);
+	// The power light: the oval under the badge.
+	if (light)
+	{
+		FillCircle(cx, sy + 66, 16, 0xff2a1f, light * 26 / 256);
+		FillCircle(cx, sy + 66, 8, 0xff3b2f, light * 64 / 256);
+	}
+	FillRound(cx - 10, sy + 63, 20, 6, 3, kInk);
+	FillRound(cx - 8, sy + 64, 16, 4, 2, Mix(0x3a3540, 0xff4a3c, light));
+	// The barrel legs at the corners, in front of everything.
+	Leg(cx - 146, sy + 33, bottom - 2);
+	Leg(cx + 146, sy + 33, bottom - 2);
+}
+
+// The clunk of a cartridge going home, made at 22,050 Hz: a falling low thump, the click of the
+// edge connector and, a moment later, the slot's flaps closing on it.
+std::vector<int16_t> Clunk()
+{
+	const unsigned rate = 22050, n = rate * 22 / 100;
+	std::vector<int16_t> out(n * 2);
+	uint32_t noise = 0x1234567u;
+	float hp = 0, prev = 0, phase = 0;
+	for (unsigned i = 0; i < n; ++i)
+	{
+		const float t = (float)i / rate;
+		phase += 2.0f * (float)M_PI * (150.0f - 80.0f * std::min(1.0f, t / 0.06f)) / rate;
+		float s = 0.55f * sinf(phase) * expf(-t / 0.045f);
+		noise = noise * 1664525u + 1013904223u;
+		const float white = (float)(int32_t)noise / 2147483648.0f;
+		hp = 0.6f * (hp + white - prev);   // brighter clicks: high-passed noise
+		prev = white;
+		s += 0.5f * hp * expf(-t / 0.005f);
+		if (t > 0.038f) s += 0.28f * hp * expf(-(t - 0.038f) / 0.004f) + 0.12f * sinf(phase * 1.7f) * expf(-(t - 0.038f) / 0.03f);
+		const int16_t v = (int16_t)std::clamp(s * 30000.0f, -32767.0f, 32767.0f);
+		out[2 * i] = out[2 * i + 1] = v;
+	}
+	return out;
+}
+
+inline float EaseOut(float t) { t = 1 - t; return 1 - t * t * t; }
+inline float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+} // namespace slot
+
+// The photographic scene (art/slot.q2s, made by tools/make-slot-scene.py from a render of the
+// console): the console cut out (its shadow a darkening), the cartridge with the place for each
+// game's label, and where things go. The backdrop is drawn in the Q2 Pod theme's colours. Read once from beside the player, or from
+// q2-n64/slot.q2s on the card to try another; without it the console is drawn (slot::Draw*).
+struct SlotScene
+{
+	bool ok = false;
+	std::vector<u32> plate, cart;
+	int cw = 0, ch = 0, lx = 0, ly = 0, lw = 0, lh = 0;
+	int seat_x = 0, seat_y = 0, slot_y = 0, hover_y = 0, led_x = 0, led_y = 0, led_w = 0, led_h = 0;
+};
+
+bool gCartFlow;   // Cover Flow shows cartridges (cover_set_dresser(DressAsCart))
+
+const SlotScene &LoadSlotScene()
+{
+	static SlotScene scene;
+	static bool tried;
+	if (tried) return scene;
+	tried = true;
+	for (const fs::path &path : {gDataDir / "slot.q2s", gAppDir / "slot.q2s"})
+	{
+		std::ifstream in(path, std::ios::binary);
+		if (!in) continue;
+		std::vector<unsigned char> f((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		size_t at = 0;
+		auto u16 = [&]() { unsigned v = at + 2 <= f.size() ? f[at] | f[at + 1] << 8 : 0; at += 2; return v; };
+		auto u32v = [&]() { unsigned v = u16(); return v | u16() << 16; };
+		auto unpack = [&](std::vector<u32> &out, unsigned w, unsigned h, unsigned channels) {
+			const unsigned size = u32v();
+			if (at + size > f.size() || !w || !h) return false;
+			std::vector<unsigned char> raw((size_t)w * h * channels);
+			uLongf len = raw.size();
+			if (uncompress(raw.data(), &len, f.data() + at, size) != Z_OK || len != raw.size()) return false;
+			at += size;
+			out.resize((size_t)w * h);
+			for (size_t i = 0; i < out.size(); ++i)
+			{
+				const unsigned char *p = &raw[i * channels];
+				out[i] = (channels == 4 ? (u32)p[3] << 24 : 0xff000000u) | p[0] << 16 | p[1] << 8 | p[2];
+			}
+			return true;
+		};
+		if (f.size() < 8 || memcmp(f.data(), "Q2S2", 4)) continue;
+		at = 4;
+		if (u16() != (unsigned)kW || u16() != (unsigned)kH || !unpack(scene.plate, kW, kH, 4)) continue;
+		scene.cw = u16(), scene.ch = u16();
+		if (!unpack(scene.cart, scene.cw, scene.ch, 4)) continue;
+		scene.lx = u16(), scene.ly = u16(), scene.lw = u16(), scene.lh = u16();
+		scene.seat_x = (int16_t)u16(), scene.seat_y = (int16_t)u16(), scene.slot_y = u16(), scene.hover_y = u16();
+		scene.led_x = u16(), scene.led_y = u16(), scene.led_w = u16(), scene.led_h = u16();
+		u32v();
+		if (at > f.size() || scene.lx + scene.lw > scene.cw || scene.ly + scene.lh > scene.ch) continue;
+		scene.ok = true;
+		printf("[q2-n64] cartridge scene %s\n", path.c_str());
+		break;
+	}
+	return scene;
+}
+
+// The Q2 Pod theme, as it hands a card game its pop-up's look (Q2_POPUP, patch/games.c popup_env):
+// "<style> <box> <frame> <title> <text> <pick> <pick_text>", RRGGBB as the screen shows them. The
+// box is the theme's background (its paper in Light Mode), pick its accent. Without it (an older
+// firmware, a test run) the player's own dark colours.
+struct PodTheme { u32 box = kBackground, title = kText, text = kDim, pick = 0x8a8f99; bool light = false; };
+
+PodTheme ReadPodTheme()
+{
+	PodTheme t;
+	const char *env = getenv("Q2_POPUP");
+	if (!env) return t;
+	char style[16];
+	unsigned c[6];
+	if (sscanf(env, "%15s %x %x %x %x %x %x", style, &c[0], &c[1], &c[2], &c[3], &c[4], &c[5]) != 7) return t;
+	t.box = c[0] & 0xffffff, t.title = c[2] & 0xffffff, t.text = c[3] & 0xffffff, t.pick = c[4] & 0xffffff;
+	const unsigned lum = ((t.box >> 16 & 255) * 3 + (t.box >> 8 & 255) * 6 + (t.box & 255)) / 10;
+	t.light = lum > 128;
+	return t;
+}
+
+// The backdrop: the theme's background, a touch lighter at the top, and a soft pool of its accent's
+// light behind the console so the dark console stands out on a dark theme.
+void ThemeBackdrop(std::vector<u32> &out, const PodTheme &t)
+{
+	out.resize(kW * kH);
+	const u32 top = Mix(t.box, t.light ? 0x000000 : 0xffffff, t.light ? 10 : 12);
+	const u32 glow = t.light ? Mix(t.box, t.pick, 60) : Mix(Mix(t.box, 0xffffff, 60), t.pick, 120);
+	const float strength = t.light ? 0.45f : 0.6f;
+	for (int y = 0; y < kH; ++y)
+	{
+		const u32 base = Mix(top, t.box, y * 256 / kH);
+		for (int x = 0; x < kW; ++x)
+		{
+			const float dx = (x - kW / 2) / 215.0f, dy = (y - 212) / 150.0f, r2 = dx * dx + dy * dy;
+			const float k = r2 >= 1 ? 0 : (1 - r2) * (1 - r2) * strength;
+			out[y * kW + x] = Mix(base, glow, (unsigned)(k * 256));
+		}
+	}
+}
+
+// The cartridge for a game: the photographed shell with its label pasted in (round top corners,
+// shaded as lit from above), or the drawn one. Gives its size
+// and where the label is in it.
+struct CartGeom { int cw, ch, lx, ly, lw, lh; };
+
+CartGeom CartFor(std::vector<u32> &cart, const std::vector<u32> &label_in, const u32 *art_px, unsigned aw,
+                 unsigned ah, bool art, const std::string &name, std::vector<u32> *label_out = nullptr)
+{
+	using namespace slot;
+	const SlotScene &scene = LoadSlotScene();
+	const bool photo = scene.ok && !getenv("Q2N64_DRAWN_CONSOLE");
+	std::vector<u32> label = label_in;
+	if (photo)
+	{
+		const CartGeom g{scene.cw, scene.ch, scene.lx, scene.ly, scene.lw, scene.lh};
+		if (label.empty()) MakeLabelFrom(label, art_px, aw, ah, art, name, g.lw, g.lh);
+		cart = scene.cart;
+		for (int y = 0; y < g.lh; ++y)
+			for (int x = 0; x < g.lw; ++x)
+			{
+				const int r = 3, cx0 = x < r ? r - x : x >= g.lw - r ? x - (g.lw - 1 - r) : 0, cy0 = y < r ? r - y : 0;
+				if (cx0 && cy0 && cx0 * cx0 + cy0 * cy0 > r * r) continue;
+				u32 &p = cart[(g.ly + y) * g.cw + g.lx + x];
+				if ((p >> 24) < 200) continue;
+				// Printed paper under the room's light: a little darker than the screen shows it,
+				// lit from above.
+				u32 c = Mix(label[y * g.lw + x], 0x000000, 20 + y * 30 / g.lh);
+				p = 0xff000000u | c;
+			}
+		if (label_out) *label_out = label;
+		return g;
+	}
+	if (label.empty()) MakeLabelFrom(label, art_px, aw, ah, art, name, kLabelW, kLabelH);
+	MakeCart(cart, label);
+	if (label_out) *label_out = label;
+	return {kCartW, kCartH, kLabelX, kLabelY, kLabelW, kLabelH};
+}
+
+// Cover Flow's dresser (cover_set_dresser): each game shown as its cartridge, as wide as a cover.
+void DressAsCart(const uint32_t *art, unsigned w, unsigned h, bool has_art, const char *name, uint32_t *out,
+                 unsigned *ow, unsigned *oh)
+{
+	std::vector<u32> cart;
+	std::string stem = name;
+	if (size_t dot = stem.rfind('.'); dot != std::string::npos) stem.resize(dot);
+	const CartGeom g = CartFor(cart, {}, art, w, h, has_art, stem);
+	const int dw = COVER_SIZE, dh = std::min(COVER_SIZE, (int)lroundf(g.ch * (float)COVER_SIZE / g.cw));
+	for (int y = 0; y < dh; ++y)
+		for (int x = 0; x < dw; ++x)
+			out[y * dw + x] = slot::Sample(cart.data(), g.cw, g.ch, (x + 0.5f) * g.cw / dw, (y + 0.5f) * g.ch / dh);
+	*ow = (unsigned)dw;
+	*oh = (unsigned)dh;
+}
+
+// Plays the insert. from_cover: the screen shows Cover Flow with this game in the middle, and
+// its cover becomes the cartridge; otherwise the cartridge comes down from above. Leaves the
+// last frame (cartridge seated, light on, "Loading") on the screen.
+void PlayCartridgeInsert(const fs::path &rom, bool from_cover)
+{
+	using namespace slot;
+	const SlotScene &scene = LoadSlotScene();
+	const bool photo = scene.ok && !getenv("Q2N64_DRAWN_CONSOLE");
+
+	// The cartridge and where its label is in it.
+	std::vector<u32> label, cart;
+	MakeLabel(label, rom, photo ? scene.lw : kLabelW, photo ? scene.lh : kLabelH);
+	const CartGeom g = CartFor(cart, label, nullptr, 0, 0, false, rom.stem().string());
+	const int cw = g.cw, ch = g.ch, lx = g.lx, ly = g.ly, lw = g.lw, lh = g.lh;
+	float seat_x, seat_y, hover_y;
+	if (photo) seat_x = (float)scene.seat_x, seat_y = (float)scene.seat_y, hover_y = (float)scene.hover_y;
+	else seat_x = (kW - kCartW) / 2.0f, seat_y = (float)kSeatedY, hover_y = (float)kHoverY;
+	const std::vector<u32> before(gCanvas, gCanvas + kW * kH);
+	const PodTheme theme = ReadPodTheme();
+	// The photographed console over the theme's backdrop, put together once.
+	std::vector<u32> stage;
+	if (photo)
+	{
+		ThemeBackdrop(stage, theme);
+		for (int i = 0; i < kW * kH; ++i)
+		{
+			const u32 p = scene.plate[i];
+			const unsigned a = p >> 24;
+			if (a) stage[i] = Mix(stage[i], p & 0xffffff, a + (a >> 7));
+		}
+	}
+
+	// Where the selected cover is now; the cartridge starts with its label over it.
+	const std::string covers = (gDataDir / "Covers").string();
+	int cov_x = (kW - cw) / 2, cov_y = -ch, cov_w = cw, cov_h = ch;
+	const u32 *cover_px = nullptr;
+	unsigned cover_w = 0, cover_h = 0;
+	if (from_cover)
+	{
+		cover_centre_rect(rom.parent_path().c_str(), covers.c_str(), rom.filename().c_str(), &cov_x, &cov_y, &cov_w, &cov_h);
+		cover_image(rom.parent_path().c_str(), covers.c_str(), rom.filename().c_str(), &cover_px, &cover_w, &cover_h);
+	}
+	// The cartridge's rectangle at the start. Cover Flow shows each game as its cartridge (dressed):
+	// it starts where that one is, at its size. Otherwise its label starts over the cover.
+	const bool dressed = from_cover && gCartFlow;
+	if (dressed) cover_px = nullptr;   // nothing to dissolve: it is the cartridge already
+	const float s0 = dressed ? (float)cov_w / cw : from_cover ? (float)cov_w / lw : 1.0f;
+	const float start_x = dressed ? (float)cov_x : from_cover ? cov_x - lx * s0 : seat_x;
+	const float start_y = dressed ? (float)cov_y : from_cover ? cov_y + (cov_h - lh * s0) / 2 - ly * s0 : (float)-ch;
+
+	const std::vector<int16_t> clunk = Clunk();
+	size_t clunk_sent = 0;
+	bool clunked = false;
+	const std::string title = Fit(rom.stem().string(), 20, kW - 2 * CornerInset(14, 36, 16));
+	const u32 backdrop = photo ? stage[kW * 30 + kW / 2] : 0x1a1b20;
+	const u32 ink = photo ? theme.title : kText, ink_dim = photo ? theme.text : kDim;
+
+	// The timeline, in ms: the cover turns into the cartridge as the console appears (0-340),
+	// a breath (340-460), the drop (460-720), the clunk and the light (720), the name (720-1000).
+	const unsigned kMorph = 340, kDrop = 460, kSeat = 720, kEnd = 1250;
+	ClearInput();
+	const uint64_t t0 = NowMs();
+	for (;;)
+	{
+		if (q2_quitting) return;
+		PumpEvents();
+		const Nav nav = TakeNav();
+		unsigned ms = (unsigned)(NowMs() - t0);
+		if (nav.select || nav.back || nav.tap || nav.step || nav.x) ms = kEnd;   // skip to the end
+		if (ms >= kEnd) ms = kEnd;
+
+		const float morph = EaseOut(std::min(1.0f, ms / (float)kMorph));
+		// The console shakes once at the clunk.
+		int shake = 0;
+		if (ms >= kSeat && ms < kSeat + 200)
+		{
+			const float u = (ms - kSeat) / 200.0f;
+			shake = (int)lroundf((photo ? 3.0f : 4.0f) * (1 - u) * (1 - u) * cosf(u * 3.0f * (float)M_PI));
+		}
+		const unsigned light = ms < kSeat ? 0 : (unsigned)std::min(256u, (ms - kSeat) * 256 / 140);
+		const unsigned fade = (unsigned)(morph * 256);
+		// The scene behind the cartridge, Cover Flow fading into it. The photographed console
+		// fades in where it stands; the drawn one rises from below the screen.
+		auto plate_row = [&](int y) { return stage.data() + std::clamp(y - shake, 0, kH - 1) * kW; };
+		for (int y = 0; y < kH; ++y)
+		{
+			u32 *row = gCanvas + y * kW;
+			const u32 *old = before.data() + y * kW;
+			if (photo)
+			{
+				const u32 *pl = plate_row(y);
+				for (int x = 0; x < kW; ++x) row[x] = fade >= 256 ? pl[x] : Mix(old[x], pl[x], fade);
+			}
+			else
+			{
+				const u32 bg = Mix(0x1a1b20, 0x08080a, y * 256 / kH);
+				for (int x = 0; x < kW; ++x) row[x] = fade >= 256 ? bg : Mix(old[x], bg, fade);
+			}
+		}
+		const int console_dy = photo ? 0 : (int)((1 - morph) * 130) + shake;
+		if (!photo) DrawConsoleBack(console_dy);
+
+		// The cartridge: scale, place and fade in over the morph; hover; drop with gravity.
+		float cx, cy, scale;
+		if (ms < kMorph)
+		{
+			scale = Lerp(s0, 1.0f, morph);
+			cx = Lerp(start_x, seat_x, morph);
+			cy = Lerp(start_y, hover_y, morph);
+		}
+		else
+		{
+			scale = 1.0f;
+			cx = seat_x;
+			if (ms < kDrop) cy = hover_y - 5.0f * sinf((ms - kMorph) / (float)(kDrop - kMorph) * (float)M_PI);
+			else if (ms < kSeat) { const float u = (ms - kDrop) / (float)(kSeat - kDrop); cy = Lerp(hover_y, seat_y, u * u); }
+			else cy = seat_y;
+		}
+		cy += ms >= kSeat ? shake : 0;
+		const unsigned body_alpha = from_cover && !dressed ? (unsigned)(std::min(1.0f, morph * 1.4f) * 256) : 256;
+		if (body_alpha < 256)
+		{
+			// While it forms: the label at full strength, the shell fading in around it.
+			Blit(cart.data(), cw, ch, cx, cy, cw * scale, ch * scale, body_alpha);
+			Blit(label.data(), lw, lh, cx + lx * scale, cy + ly * scale, lw * scale, lh * scale, 256 - body_alpha);
+		}
+		else Blit(cart.data(), cw, ch, cx, cy, cw * scale, ch * scale, 256);
+		// The cover itself, whole, dissolving into the label.
+		if (cover_px && ms < kMorph)
+		{
+			const float llx = cx + lx * scale, lly = cy + ly * scale, llw = lw * scale, llh = lh * scale;
+			const float fit = std::min(llw / cover_w, llh / cover_h);
+			const float w = Lerp((float)cov_w, cover_w * fit, morph), h = Lerp((float)cov_h, cover_h * fit, morph);
+			Blit(cover_px, (int)cover_w, (int)cover_h, llx + (llw - w) / 2, lly + (llh - h) / 2, w, h,
+			     (unsigned)((1 - morph) * 256));
+		}
+		if (photo)
+		{
+			// The console in front of the cartridge: below the slot line, the plate again.
+			if (ms >= kDrop)
+				for (int y = std::max(0, scene.slot_y + shake); y < kH; ++y)
+				{
+					const u32 *pl = plate_row(y);
+					for (int x = std::max(0, (int)cx - 1); x < std::min(kW, (int)ceilf(cx + cw) + 1); ++x) gCanvas[y * kW + x] = pl[x];
+				}
+			// The power light: orange-red, glowing on the console round it.
+			if (light)
+			{
+				const int lcx = scene.led_x + scene.led_w / 2, lcy = scene.led_y + scene.led_h / 2 + shake;
+				FillRound(lcx - scene.led_w, lcy - 4, 2 * scene.led_w, 12, 6, 0xff5a28, light * 14 / 256);
+				FillRound(lcx - scene.led_w * 2 / 3, lcy - 2, scene.led_w * 4 / 3, 8, 4, 0xff5a28, light * 22 / 256);
+				FillRound(scene.led_x + 1, scene.led_y + 2 + shake, scene.led_w - 2, std::max(2, scene.led_h - 5), 2,
+				          0xff6a34, light * 230 / 256);
+				FillRound(scene.led_x + 4, scene.led_y + 3 + shake, scene.led_w - 8, 2, 1, 0xffc49a, light * 160 / 256);
+			}
+		}
+		else DrawConsoleFront(console_dy, light);
+
+		// The name, once it's in.
+		if (ms >= kSeat)
+		{
+			const unsigned a = std::min(256u, (ms - kSeat) * 256 / 280);
+			TextCentred(kW / 2, 18, title.c_str(), Mix(backdrop, ink, a), 20);
+			TextCentred(kW / 2, 46, "Loading...", Mix(backdrop, ink_dim, a), 16);
+		}
+		q2_present();
+
+		// The clunk, fed to the sound queue as it has room, from the moment it seats.
+		if (ms >= kSeat && !clunked) { clunked = true; q2_audio_reset(); q2_audio_set_rate(22050); }
+		if (clunked && clunk_sent < clunk.size() / 2 && NowMs() - t0 < kSeat + 400)
+		{
+			const size_t n = std::min<size_t>(clunk.size() / 2 - clunk_sent, q2_audio_room());
+			if (n) { q2_audio_write_lr(clunk.data() + clunk_sent * 2, (unsigned)n); clunk_sent += n; }
+			q2_audio_service();
+		}
+		if (ms >= kEnd) break;
+		q2_wait(q2_clock_ns() + 15000000ull);
+	}
+	ClearInput();
 }
 
 void ShowMessage(const char *title, const char *line)
@@ -1278,6 +1954,8 @@ int main(int argc, char **argv)
 	pthread_create(&monitor, nullptr, MonitorThread, nullptr);
 	gCanvas = q2_canvas();
 	LoadSettings();
+	// Cover Flow shows each game as its cartridge, the cover as its label (menu: Cartridge insert).
+	if (gSettings.insert && !getenv("Q2N64_PLAINCOVERS")) { cover_set_dresser(DressAsCart); gCartFlow = true; }
 	// The owner's boot intro, if there is one (tools/make-intro.py): q2-n64/intro.q2v on
 	// the card, else one packed with the player (intro/intro.q2v in the source tree).
 	if (!getenv("Q2N64_NOINTRO"))
@@ -1309,7 +1987,9 @@ int main(int argc, char **argv)
 	{
 		fs::path rom = direct_rom ? fs::path(direct_rom) : RunRomList();
 		if (rom.empty() || q2_quitting) break;
-		ShowMessage("Loading", rom.stem().string().c_str());
+		if (!direct_rom && gSettings.insert && !getenv("Q2N64_NOINSERT")) PlayCartridgeInsert(rom, gSettings.view == 0);
+		else ShowMessage("Loading", rom.stem().string().c_str());
+		if (q2_quitting) break;
 		printf("[q2-n64] opening %s\n", rom.c_str());
 		gQuitGame = false;
 		// The renderer takes its screen size when the game opens.
