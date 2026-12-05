@@ -1,19 +1,21 @@
 # N64
 
+**Storage update:** On-device ROMs now live in `.emuhub/ROMs/n64` and persistent data in `.emuhub/q2-n64/`, even when launched standalone. Run the updated EmuHub first to migrate the earlier root-level ROMs and data folders; retain backups and resolve conflicting files manually. No additional stable release is implied by this source change.
+
 A Nintendo 64 player for the Shanling Q2 running [Q2 Pod](https://github.com/DiamondBond/q2-pod). It appears as **N64** in **Library → Games**.
 
 The emulator core is [DaedalusX64](https://github.com/DaedalusX64/daedalus), the N64 emulator written for the PSP. The PSP's CPU is MIPS, like the Q2's Ingenic X2000, so its dynamic recompiler, which turns N64 MIPS code into native MIPS code, runs on the Q2 with a small patch (`patches/daedalus-q2.patch`). Graphics and audio are high-level emulated, as on the PSP. The Q2 has no 3D GPU, so a software rasteriser draws each frame.
 
 The archive includes no ROMs.
 
-On the Q2, the shared game library is `/mnt/mmc/ROMs/n64`; saves, states, covers and settings remain in `/mnt/mmc/q2-n64`. Legacy standalone and EmuHub files are imported on first launch without replacing existing destination files; originals are retained. Host testing still honors `Q2N64_DATA`. EmuHub must stop moving the persistent directory into its installation tree before the coordinated rollout.
+On the Q2, the shared game library is `/mnt/mmc/.emuhub/ROMs/n64`; saves, states, covers and settings remain in `/mnt/mmc/.emuhub/q2-n64`. Legacy standalone and EmuHub files are imported on first launch without replacing existing destination files; originals are retained. Host testing still honors `Q2N64_DATA`. Use the updated EmuHub to migrate earlier root-level data before launching this build.
 
 > **Status: early.** On MIPS under QEMU (`qemu-mipsel -cpu P5600` with the Q2's own libraries), *The Legend of Zelda: Ocarina of Time* (USA) boots through the N64 logo, title screen, file select and name entry into the opening cutscene with the dynarec, and *Super Mario 64* plays: title, intro, the castle grounds, pause, save states and EEPROM saves. The CPU core passes the same CPU test ROMs as Daedalus' interpreter, and a hand-built F3DEX2 display list draws correctly. Nothing has run on a physical Q2 yet; the [speed estimate](#speed) below comes from counting the MIPS instructions the player runs. Turn on **Show speed** in the menu to see the real thing. Expect graphics glitches.
 
 ## Install
 
 1. Download `n64.zip` from Releases and unzip it at the card's root. It holds one hidden folder, `.n64`.
-2. Copy your ROMs (`.z64`, `.n64` or `.v64`) into `ROMs/n64` on the card. The folder is created the first time N64 runs, or you can make it yourself.
+2. Copy your ROMs (`.z64`, `.n64` or `.v64`) into `.emuhub/ROMs/n64` on the card. The folder is created the first time N64 runs, or you can make it yourself.
 3. Open **Library → Games → N64**.
 
 N64 needs Q2 Pod's **Devices** app for controllers. The App Store installs it with N64 (`needs=devices`).
@@ -74,21 +76,21 @@ Press any key, tap, or press a controller button to skip to the end; **Cartridge
 the menu turns the animation off and shows plain covers in Cover Flow.
 
 For a game's cover, put a `.png`, `.jpg` or `.jpeg` with the ROM's name beside it, for
-example `Super Mario 64.png` beside `Super Mario 64.z64` in `ROMs/n64`, or in
-`q2-n64/Covers`. PNGs up to 1024 pixels a side and JPEGs up to 2048 are read (8 MB at most),
-resized once and kept in `q2-n64/.cover-cache`. The label shows the top of the cover, where box
+example `Super Mario 64.png` beside `Super Mario 64.z64` in `.emuhub/ROMs/n64`, or in
+`.emuhub/q2-n64/Covers`. PNGs up to 1024 pixels a side and JPEGs up to 2048 are read (8 MB at most),
+resized once and kept in `.emuhub/q2-n64/.cover-cache`. The label shows the top of the cover, where box
 art carries its title.
 
 The console and cartridge come from `.n64/slot.q2s`, made from a rendered clip of the console
 by `tools/make-slot-scene.py` (the console cut out, the badge's logo blanked, the cartridge with
-the place for each label). A `slot.q2s` in `q2-n64` on the card is used instead, to try another;
+the place for each label). A `slot.q2s` in `.emuhub/q2-n64` on the card is used instead, to try another;
 without either, a drawn console is used.
 
 ## Menu
 
 The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, or touch pick a row; Centre or Play/Pause chooses it; Return, MENU or B closes the menu.
 
-- **Save state / Load state / State slot**: ten slots per game, in `q2-n64/SaveStates`.
+- **Save state / Load state / State slot**: ten slots per game, in `.emuhub/q2-n64/SaveStates`.
 - **Frame skip**: Off, Auto, Auto ×2, 1 of 2, 2 of 3. Auto skips drawing frames when the game falls behind.
 - **Resolution**: Full (320×240), 3/4 (240×180, 56% of the pixels to draw) or Half (160×120, a quarter), stretched to 320×240. Takes effect from the next game you start.
 - **Drawing**: Both cores (default), Second core or Same core. The emulation thread queues triangles and drawing threads draw them: with Both cores two threads each draw their own 16-row bands of every triangle (as [Q2-ClassiCube](https://github.com/Carbon-66/Q2-ClassiCube) does), sharing the X2000's two cores with the emulation; with Second core one thread draws everything. Same core draws on the emulation thread. If the Q2 ever freezes with Both cores, try Second core.
@@ -100,11 +102,11 @@ The wheel (clockwise moves down), Next/Previous, a controller's D-pad or stick, 
 - **CPU**: Dynarec (fast, the default) or Interpreter (much slower; for when a game won't run with the dynarec). Takes effect from the next game you start.
 - **Quit game**: back to the game list.
 
-In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `q2-n64/SaveGames`.
+In-game saves (EEPROM, SRAM, Flash, Controller Pak) are kept in `.emuhub/q2-n64/SaveGames`.
 
 ## Boot intro
 
-The player can open with a short video of your own: put `intro.q2v` in `q2-n64` on the card
+The player can open with a short video of your own: put `intro.q2v` in `.emuhub/q2-n64` on the card
 and it plays, with sound, each time the player starts. Any button, tap or controller press
 skips it; delete the file to turn it off. A build tree can also carry one: `intro/intro.q2v`
 is packed into `n64.zip` (as `.n64/intro.q2v`) when it's there, and is played when the card
@@ -172,7 +174,7 @@ make Q2_SYSROOT=... Q2_LIBCXX=...   # dist/n64.zip
 
 GitHub Actions (`.github/workflows/build.yml`) builds the toolchain (cached), the player and `n64.zip`, and runs the host tests, the MIPS tests under `qemu-mipsel` and the CPU test ROMs. Both host and MIPS jobs must pass before publishing. A new `VERSION` on `main`, a matching `v*` tag, or a manual workflow run on `main` with `publish` enabled publishes `n64.zip` as a release. Existing releases are not overwritten.
 
-If N64 doesn't start or misbehaves on the Q2, `q2-n64/q2-n64.log` on the card says how far it got (the run before is `q2-n64-previous.log`): the intro, the ROMs found and where, each game opened and how it ended, and while a game runs a line every 5 s (every 30 s after the first minute) with the VIs and frames so far: if the screen stays black, those say whether the game is running, drawing or stuck.
+If N64 doesn't start or misbehaves on the Q2, `.emuhub/q2-n64/q2-n64.log` on the card says how far it got (the run before is `q2-n64-previous.log`): the intro, the ROMs found and where, each game opened and how it ended, and while a game runs a line every 5 s (every 30 s after the first minute) with the VIs and frames so far: if the screen stays black, those say whether the game is running, drawing or stuck.
 
 `tests/fbshim.c` runs the real player (not headless) under `qemu-mipsel` on a fake Q2 panel: `LD_PRELOAD` it with `-E`, and `FB_DUMP=dir` writes the frames shown.
 
