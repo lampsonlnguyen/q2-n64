@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The boot intro: q2-n64/intro.q2v on the card, if it's there, plays once when the player
-// starts. tools/make-intro.py makes one from any video (the format is described there).
+// starts, filling the screen (cropped to fit). tools/make-intro.py makes one from any video (the
+// format is described there).
 // Nothing is shipped: the clip is the owner's own.
 #include "SysQ2/Intro.h"
 #include "SysQ2/q2_platform.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 namespace
@@ -61,8 +63,31 @@ bool Q2_PlayIntro(const char *path)
 	std::vector<uint8_t> packed;
 	std::vector<uint16_t> delta(pixels);
 	uint32_t *canvas = q2_canvas();
-	const int x0 = (kViewW - h.width) / 2, y0 = (kViewH - h.height) / 2;
 	std::fill(canvas, canvas + kViewW * kViewH, 0u);
+	// Filling the screen: the picture scaled up until it covers the 375x320 view, its middle
+	// kept and what overhangs cropped (a 16:9 clip loses its sides, a 4:3 one a little top and
+	// bottom), sampled bilinearly. Q2N64_INTRO_FIT=1 shows it whole instead, black around it.
+	const bool fit = getenv("Q2N64_INTRO_FIT") != nullptr;
+	const float scale = fit ? std::min((float)kViewW / h.width, (float)kViewH / h.height)
+	                        : std::max((float)kViewW / h.width, (float)kViewH / h.height);
+	const int out_w = std::min(kViewW, (int)(h.width * scale + 0.5f)), out_h = std::min(kViewH, (int)(h.height * scale + 0.5f));
+	const int ox = (kViewW - out_w) / 2, oy = (kViewH - out_h) / 2;
+	// Per output column and row: the two source pixels either side and the weight of the second.
+	struct Tap { uint16_t a, b; uint16_t w; };
+	auto taps = [&](int n, int src_n) {
+		std::vector<Tap> t(n);
+		const float left = (n - src_n * scale) / 2;   // where the scaled picture starts: < 0 when cropped
+		for (int i = 0; i < n; ++i)
+		{
+			const float s = (i + 0.5f - left) / scale - 0.5f;
+			const float c = std::clamp(s, 0.0f, (float)src_n - 1);
+			const int a = (int)c;
+			t[i] = {(uint16_t)a, (uint16_t)std::min(a + 1, src_n - 1), (uint16_t)((c - a) * 256)};
+		}
+		return t;
+	};
+	const std::vector<Tap> cols = taps(out_w, h.width), rows = taps(out_h, h.height);
+	std::vector<uint32_t> rgb(pixels);
 
 	if (!audio.empty()) q2_audio_set_rate(h.audio_rate);
 	size_t audio_sent = 0;
@@ -79,16 +104,27 @@ bool Q2_PlayIntro(const char *path)
 		if (uncompress(reinterpret_cast<Bytef *>(delta.data()), &out, packed.data(), size) != Z_OK || out != pixels * 2) break;
 		for (size_t p = 0; p < pixels; ++p) frame[p] ^= delta[p];
 
-		// RGB565 to the 375x320 view, centred, with black around it.
-		for (int y = 0; y < h.height; ++y)
+		// RGB565 to RGB888, then scaled into the view.
+		for (size_t p = 0; p < pixels; ++p)
 		{
-			const uint16_t *src = frame.data() + (size_t)y * h.width;
-			uint32_t *dst = canvas + (y0 + y) * kViewW + x0;
-			for (int x = 0; x < h.width; ++x)
+			const uint32_t c = frame[p];
+			const uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+			rgb[p] = (r << 19 | (r >> 2) << 16) | (g << 10 | (g >> 4) << 8) | (b << 3 | b >> 2);
+		}
+		auto lerp = [](uint32_t a, uint32_t b, unsigned w) {
+			const uint32_t rb = ((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8;
+			const uint32_t g = ((a & 0x00ff00) * (256 - w) + (b & 0x00ff00) * w) >> 8;
+			return (rb & 0xff00ff) | (g & 0x00ff00);
+		};
+		for (int y = 0; y < out_h; ++y)
+		{
+			const Tap ty = rows[y];
+			const uint32_t *r0 = rgb.data() + (size_t)ty.a * h.width, *r1 = rgb.data() + (size_t)ty.b * h.width;
+			uint32_t *dst = canvas + (oy + y) * kViewW + ox;
+			for (int x = 0; x < out_w; ++x)
 			{
-				const uint32_t c = src[x];
-				const uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-				dst[x] = (r << 19 | (r >> 2) << 16) | (g << 10 | (g >> 4) << 8) | (b << 3 | b >> 2);
+				const Tap tx = cols[x];
+				dst[x] = lerp(lerp(r0[tx.a], r0[tx.b], tx.w), lerp(r1[tx.a], r1[tx.b], tx.w), ty.w);
 			}
 		}
 
