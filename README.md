@@ -89,7 +89,7 @@ without either, a drawn console is used.
 ### Your own title picture
 
 The title bar shows **N64** in text. To put a picture of your own there instead, copy a PNG
-(with a transparent background, as the bar is grey) or a JPEG to `q2-n64/title.png` (or
+(with a transparent background, as the bar is grey) or a JPEG to `.emuhub/q2-n64/title.png` (or
 `title.jpg`) on the card. It is scaled to fit 36 pixels high and 150 wide, and read with the
 covers' reader, so the same size limits apply. Nothing of the kind ships with the app.
 

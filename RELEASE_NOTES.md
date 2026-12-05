@@ -1,11 +1,11 @@
-N64 0.4.9 for Q2 Pod. This is an early emulator release.
+N64 0.4.9 beta 1 for Q2 Pod. This is an early emulator release, a beta: try it and say what you find.
 
 New in 0.4.9:
 
 - **Cartridges, after slot.** Cover Flow shows each game as an N64 Game Pak with its cover as the label (a game without one gets a label with its name).
 - **Cartridge insert.** Picking a game lifts its cartridge out of Cover Flow and drops it into the console with a clunk; the power light comes on and the game loads. Press any key, tap or press a controller button to skip it; **Cartridge insert** in the in-game menu turns it off (and shows plain covers again).
 - **An N64 look**, after Carbon-66's PSX Emu: a grey title bar with an X to leave, the game count and the controller's four colours, a bar of control hints at the foot (Centre Play, wheel Browse, List/Covers, which a tap switches), the Exo 2 face throughout, the chosen row in the A button's blue, and an app icon.
-- **Your own title picture**: a `title.png` (or `.jpg`) in `q2-n64` on the card takes the title bar's place of the name.
+- **Your own title picture**: a `title.png` (or `.jpg`) in `.emuhub/q2-n64` on the card takes the title bar's place of the name.
 - **In your theme's colours.** The backdrop behind the console takes the Q2 Pod theme's background (Light Mode's paper too) with its accent as a glow, and the game's name its text colours.
 
 New in 0.4.7:
