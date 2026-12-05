@@ -1,6 +1,6 @@
-N64 0.5.0 for Q2 Pod. This is an early emulator release.
+N64 0.5.1 for Q2 Pod. This is an early emulator release.
 
-New in 0.5.0:
+New in 0.5.1:
 
 - **The intro's whole wordmark shows.** Filling the screen crops the intro's sides; the crop can now sit off-centre (an intro's `crop_x`, `tools/make-intro.py --crop-x`), and the intro packed with the app moves it right so "NINTENDO 64" is on screen to its end.
 
