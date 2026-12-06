@@ -29,11 +29,10 @@ else
     sysroot="${Q2_SYSROOT:?Q2 sysroot with glibc 2.28 headers and the Q2 libraries in lib/}"
     libcxx="${Q2_LIBCXX:?libc++ install prefix built for mipsel nan2008}"
     out=build/q2
-    # As Q2-PSXEmu: the program is not PIE (--image-base below), so its own code is built
-    # non-PIC (-mabicalls -fno-pic: direct jal and %hi/%lo addresses instead of a GOT load
-    # and a jalr through $t9 for every call and global), with no stack protector.
+    # No stack protector, as Q2-PSXEmu. (Not its -fno-pic: our static libc++ is PIC, and
+    # non-PIC callers crashed the MIPS tests at start-up.)
     flags=(--target=mipsel-linux-gnu "--sysroot=$sysroot" -march=mips32r2 -mabi=32 -mfp64 -mnan=2008 -mabs=2008
-           -mabicalls -fno-pic -G0 -O2 -fno-stack-protector -ffunction-sections -fdata-sections -D_GNU_SOURCE ${Q2_CFLAGS:-})
+           -G0 -O2 -fno-stack-protector -ffunction-sections -fdata-sections -D_GNU_SOURCE ${Q2_CFLAGS:-})
     cc=(clang "${flags[@]}")
     cxx=(clang++ "${flags[@]}" -std=gnu++23 -nostdinc++ -isystem "$libcxx/include/c++/v1" -fno-rtti)
     arch_files=("$dsrc"/DynaRec/mips/*.cpp "$dsrc"/DynaRec/mips/DynaRecStubs.S)
@@ -77,7 +76,7 @@ compile() {
     if [ -f "$o" ] && [ "$o" -nt "$f" ] && [ -z "${FORCE:-}" ]; then echo "$o"; return; fi
     case "$f" in
         *.c) "${cc[@]}" "${defs[@]}" "${inc[@]}" -std=gnu11 -Wall -c "$f" -o "$o" ;;
-        # The dynarec stubs use absolute addresses (non-PIE program), as C and C++ now do.
+        # The dynarec stubs use absolute addresses (non-PIE program); C and C++ stay PIC.
         *.S) "${cc[@]}" ${HOST:+} $([ -z "${HOST:-}" ] && echo -fno-pic) "${defs[@]}" "${inc[@]}" -I"$root/src/SysQ2" -c "$f" -o "$o" ;;
         # The hot paths at -O3, as Q2-PSXEmu builds its core: the R4300 core and dynarec,
         # display lists and textures, audio microcode, and the rasteriser.
