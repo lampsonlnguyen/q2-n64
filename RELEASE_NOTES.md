@@ -1,4 +1,9 @@
-N64 0.5.1 for Q2 Pod. This is an early emulator release.
+N64 0.5.2 for Q2 Pod. This is an early emulator release.
+
+New in 0.5.2:
+
+- **No stripes when a game opens.** Diddy Kong Racing switches its video on before it has drawn anything, and the player showed N64 memory as it stood: a flash of coloured stripes. For a game's first 3 seconds, until it draws its first frame, the screen now stays black. Programs that draw with the CPU (homebrew, test ROMs) show after that.
+- **Faster build.** As Carbon-66's PSX Emu builds its core, the CPU core, dynarec, display lists, audio microcode and rasteriser are now compiled at `-O3`, and nothing is built with a stack protector.
 
 New in 0.5.1:
 
