@@ -112,10 +112,11 @@ public:
 	// boot screens) sends no display lists and may never flip: show its buffer anyway.
 	void VerticalBlank()
 	{
+		++mVis;
 		// Not for a game that draws with display lists: those land in our own frame, not in
 		// RDRAM, so during a loading pause RDRAM holds stale memory (the stripes between
 		// scenes). Its last frame stays up instead, as on a real N64.
-		if (++mVblsWithoutDisplayList >= 30 && !mDrawsWithRsp)
+		if (++mVblsWithoutDisplayList >= 30 && CpuDrawn())
 		{
 			if ((mVblsWithoutDisplayList & 3) == 0)
 			{
@@ -145,7 +146,8 @@ public:
 			// A flip with nothing new drawn: a game that draws with display lists keeps its
 			// last frame; one that draws with the CPU shows the buffer from RDRAM.
 			if (ViBlanked()) { if (ViOn()) ShowBlack(); }
-			else if (!mDrawsWithRsp) ShowCpuFramebuffer(current_origin);
+			else if (CpuDrawn()) ShowCpuFramebuffer(current_origin);
+			else if (!mDrawsWithRsp && ViOn()) ShowBlack();
 		}
 		else if (!gFrameskipActive)
 		{
@@ -174,6 +176,13 @@ public:
 	}
 
 private:
+	// A game's first few seconds: until its first display list, black, not RDRAM. A 3D game
+	// can turn the VI on and flip before it has drawn anything (Diddy Kong Racing does), and
+	// its buffer then holds whatever memory had: a flash of coloured stripes. A program that
+	// really draws with the CPU sends no display lists at all, and shows after this.
+	static constexpr u32 kCpuGraceVis = 180;   // 3 s at 60 VIs a second
+	bool CpuDrawn() const { return !mDrawsWithRsp && mVis >= kCpuGraceVis; }
+
 	// libultra's osViBlack(TRUE) writes 0 to VI_V_START, so the VI sends no picture lines;
 	// games use it while booting and between scenes, when the buffer it points at still
 	// holds whatever RDRAM had (the garbage seen for a second when a game starts).
@@ -262,7 +271,7 @@ private:
 
 	std::vector<u32> mBlack;
 	bool mDrawsWithRsp = false;
-	u32 mDisplayLists = 0, mVblsWithoutDisplayList = 0;
+	u32 mDisplayLists = 0, mVblsWithoutDisplayList = 0, mVis = 0;
 	u32 mLastOrigin = 0, mFrame = 0;
 	bool mOldSkip = false, mOlderSkip = false;
 };
