@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -100,7 +101,8 @@ typedef struct {
     unsigned char *rows[PNG_SOURCE_LIMIT];
 } Decode;
 
-static Cover covers[CACHE_COUNT];
+/* Page-aligned, so cover_release can hand its pages back whole. */
+static Cover covers[CACHE_COUNT] __attribute__((aligned(4096)));
 static unsigned age;
 static char cache_dir[768];
 
@@ -427,6 +429,14 @@ void cover_set_dresser(CoverDresser fn) {
 void cover_clear(void) {
     for (unsigned i = 0; i < CACHE_COUNT; ++i) covers[i].name[0] = 0;
     age = 0;
+}
+
+void cover_release(void) {
+    cover_clear();
+    /* Zero-fill pages: the kernel takes them back now and gives fresh ones when Cover Flow
+     * draws again. */
+    uintptr_t start = (uintptr_t)covers, end = (start + sizeof covers) & ~(uintptr_t)4095;
+    if (end > start) madvise(covers, end - start, MADV_DONTNEED);
 }
 
 static bool artwork_in(const char *directory, const char *name, Cover *cover) {

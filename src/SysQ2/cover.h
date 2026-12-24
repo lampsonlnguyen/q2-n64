@@ -16,6 +16,8 @@ extern "C" {
 #define COVER_REACH 3.5f
 
 void cover_clear(void);
+/* A game is starting: the covers held go, their memory back to the system. */
+void cover_release(void);
 /* What Cover Flow shows for a game: given its artwork as read (art false: none, the pixels a
  * plain cartridge), fill out (COVER_SIZE square at most) and its size; a size of 0 shows the
  * artwork as it is. Setting it clears the covers held. Used to show each game as a cartridge

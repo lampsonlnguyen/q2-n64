@@ -217,3 +217,8 @@ Environment for testing without a Q2: `Q2N64_HEADLESS=1` (no framebuffer), `Q2N6
 ## Licence
 
 GPL-2.0-or-later (see `COPYING`).
+
+## Languages
+
+The menus show the language Q2 Pod is set to, in 33 languages. The translations are part of the app; see
+[lang/README.md](lang/README.md) to correct one.

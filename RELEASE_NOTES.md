@@ -1,4 +1,9 @@
-N64 0.5.2 for Q2 Pod. This is an early emulator release.
+N64 0.6.0 for Q2 Pod. This is an early emulator release.
+
+New in 0.6.0:
+
+- **Your language.** The menus show the language Q2 Pod is set to, in 33 languages. The translations are part of the app; games keep their own language.
+- **Damaged files.** A damaged console scene or intro is refused instead of reading or writing past its picture or sound.
 
 New in 0.5.2:
 

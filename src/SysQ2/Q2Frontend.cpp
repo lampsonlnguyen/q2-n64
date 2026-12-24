@@ -6,6 +6,7 @@
 
 #include "SysQ2/Q2Frontend.h"
 #include "SysQ2/RendererQ2.h"
+#include "SysQ2/q2_lang.h"
 #include "SysQ2/q2_platform.h"
 #include "SysQ2/Intro.h"
 #include "SysQ2/cover.h"
@@ -280,8 +281,21 @@ void DrawGlyph(int x, int y, const unsigned char (&mask)[H][S], u32 ink, int rig
 }
 
 // size 16, 20 or 24 (titles). Returns the text width.
+// The Q2 Pod language's texts (q2_lang.h). T: an English text of ours, translated; names of games
+// and files are never looked up. (Not Daedalus' Translate, which is the core's own.)
+inline const char *T(const char *english) { return q2l_text(english); }
+struct LangInk { u32 ink; int right; };
+void LangPut(void *context, int x, int y, unsigned alpha)
+{
+	const LangInk &c = *static_cast<const LangInk *>(context);
+	if (x < 0 || x >= c.right || x >= kW || y < 0 || y >= kH) return;
+	u32 *p = gCanvas + y * kW + x;
+	*p = alpha == 255 ? c.ink : Mix(*p, c.ink, alpha);
+}
+
 int TextWidth(const char *s, int size)
 {
+	if (q2l_on()) return q2l_width(s, size);
 	const unsigned char *adv = size >= 24 ? advance_24 : size >= 20 ? advance_20 : advance;
 	int w = 0;
 	for (; *s; ++s) w += adv[GlyphIndex((unsigned char)*s)];
@@ -290,6 +304,12 @@ int TextWidth(const char *s, int size)
 
 void Text(int x, int y, const char *s, u32 ink, int size = 16, int right = kW)
 {
+	if (q2l_on())
+	{
+		LangInk c = {ink, kW};
+		q2l_draw(s, q2l_fit(s, size, right - x), size, x, y, right, LangPut, &c);
+		return;
+	}
 	for (; *s; ++s)
 	{
 		int g = GlyphIndex((unsigned char)*s);
@@ -304,6 +324,13 @@ void Text(int x, int y, const char *s, u32 ink, int size = 16, int right = kW)
 
 void TextCentred(int cx, int y, const char *s, u32 ink, int size = 16)
 {
+	if (q2l_on())
+	{
+		const int room = 2 * std::min(cx, kW - cx) - 16, own = q2l_fit(s, size, room), w = q2l_width(s, own);
+		LangInk c = {ink, kW};
+		q2l_draw(s, own, size, cx - std::min(w, room) / 2, y, kW, LangPut, &c);
+		return;
+	}
 	Text(cx - TextWidth(s, size) / 2, y, s, ink, size);
 }
 
@@ -431,6 +458,13 @@ int Hint(int x, int mark, const char *what)
 		for (int i = 0; i < 14; ++i) FillRect(x + 3 + i, y - 7 + i / 2, 1, 14 - i, ink);
 	if (mark == MARK_VIEW)
 		for (int i = 0; i < 3; ++i) FillRect(x + 1, y - 6 + i * 5, 15, 3, ink);
+	what = T(what);
+	if (q2l_on())
+	{
+		const int room = 56;   // three hints share the foot, left of the stripes
+		Text(x + 21, y - 9, what, ink, 16, x + 21 + room);
+		return x + 21 + q2l_width(what, q2l_fit(what, 16, room)) + 10;
+	}
 	Text(x + 21, y - 9, what, ink, 16);
 	return x + 21 + TextWidth(what, 16) + 12;
 }
@@ -870,7 +904,7 @@ int DrawList(const char *title, const std::vector<MenuRow> &rows, int selected, 
 		if (sel) FillRound(x, y, kW - 2 * x, row_h - 4, 8, kAccent);
 		const MenuRow &r = rows[idx];
 		const int value_w = r.value.empty() ? 0 : TextWidth(r.value.c_str(), 16) + 12;
-		Text(x + 12, y + 7, r.label.c_str(), sel ? kAccentText : kText, 16, kW - x - 12 - value_w);
+		Text(x + 12, y + 7, T(r.label.c_str()), sel ? kAccentText : kText, 16, kW - x - 12 - value_w);
 		if (!r.value.empty()) Text(kW - x - 12 - value_w + 12, y + 7, r.value.c_str(), sel ? kAccentText : kDim);
 		if (tapped && tap_y >= y && tap_y < y + row_h && tap_x >= 8 && tap_x < kW - 8) hit = idx;
 	}
@@ -914,19 +948,19 @@ bool RunGameMenuLoop()
 		rows[R_SAVE] = {"Save state", ""};
 		rows[R_LOAD] = {"Load state", ""};
 		rows[R_SLOT] = {"State slot", slot};
-		rows[R_SPEED] = {"Frame skip", kFrameskipNames[gSettings.frameskip]};
+		rows[R_SPEED] = {"Frame skip", T(kFrameskipNames[gSettings.frameskip])};
 		static const char *const kResNames[] = {"Full", "Half", "3/4"};
 		const bool res_now = gQ2Width == ResolutionWidth();
-		rows[R_RES] = {"Resolution", std::string(kResNames[gSettings.resolution]) + (res_now ? "" : " (next game)")};
+		rows[R_RES] = {"Resolution", std::string(T(kResNames[gSettings.resolution])) + (res_now ? "" : T(" (next game)"))};
 		static const char *const kDrawing[] = {"Same core", "Second core", "Both cores"};
-		rows[R_THREADS] = {"Drawing", kDrawing[gSettings.threads]};
-		rows[R_SCREEN] = {"Screen", gSettings.screen ? "Large" : "Original"};
-		rows[R_FILTER] = {"Texture filter", gSettings.filter ? "Smooth" : "Sharp"};
-		rows[R_WHEEL] = {"Wheel", gSettings.wheel ? "Steers stick" : "C-left / C-right"};
-		rows[R_SHOWSPEED] = {"Show speed", gSettings.show_speed ? "On" : "Off"};
-		rows[R_INSERT] = {"Cartridge insert", gSettings.insert ? "On" : "Off"};
+		rows[R_THREADS] = {"Drawing", T(kDrawing[gSettings.threads])};
+		rows[R_SCREEN] = {"Screen", T(gSettings.screen ? "Large" : "Original")};
+		rows[R_FILTER] = {"Texture filter", T(gSettings.filter ? "Smooth" : "Sharp")};
+		rows[R_WHEEL] = {"Wheel", T(gSettings.wheel ? "Steers stick" : "C-left / C-right")};
+		rows[R_SHOWSPEED] = {"Show speed", T(gSettings.show_speed ? "On" : "Off")};
+		rows[R_INSERT] = {"Cartridge insert", T(gSettings.insert ? "On" : "Off")};
 		rows[R_CPU] = {"CPU", std::string(gSettings.cpu ? "Interpreter" : "Dynarec") +
-		                          ((gSettings.cpu == 1) == !gDynarecEnabled ? "" : " (next game)")};
+		                          ((gSettings.cpu == 1) == !gDynarecEnabled ? "" : T(" (next game)"))};
 		rows[R_QUIT] = {"Quit game", ""};
 
 		memcpy(gCanvas, frozen.data(), frozen.size() * sizeof(u32));
@@ -949,7 +983,7 @@ bool RunGameMenuLoop()
 			return true;
 		case R_LOAD:
 			if (fs::exists(state)) { CPU_RequestLoadState(state); ClearInput(); return true; }
-			status = "No state in this slot";
+			status = T("No state in this slot");
 			break;
 		case R_SLOT: gSettings.slot = (gSettings.slot + 1) % 10; break;
 		case R_SPEED: gSettings.frameskip = (gSettings.frameskip + 1) % 5; ApplySettings(); break;
@@ -1070,9 +1104,10 @@ fs::path RunRomList()
 		{
 			DrawFrame("N64", "0 / 0");
 			Hint(kHintX, MARK_CENTRE, "Look again");
-			Text(40, 74, "No games yet.", kN64Yellow, 20);
+			Text(40, 74, T("No games yet."), kN64Yellow, 20, kW - 24);
 			static const char *const lines[] = {"Copy your own .z64, .n64 or", ".v64 ROMs to ROMs/n64 on the", "card, then press Centre."};
-			for (int i = 0; i < 3; ++i) Text(40, 110 + i * 26, lines[i], kText, 16);
+			static const char *const lang_lines[] = {"Copy games to:", ".emuhub/ROMs/n64", "Then press Centre."};
+			for (int i = 0; i < 3; ++i) Text(40, 110 + i * 26, q2l_on() ? T(lang_lines[i]) : lines[i], kText, 16, kW - 24);
 			q2_present();
 			if (nav.back) return {};
 			q2_wait(q2_clock_ns() + 250000000ull);
@@ -1552,7 +1587,8 @@ const SlotScene &LoadSlotScene()
 		auto u32v = [&]() { unsigned v = u16(); return v | u16() << 16; };
 		auto unpack = [&](std::vector<u32> &out, unsigned w, unsigned h, unsigned channels) {
 			const unsigned size = u32v();
-			if (at + size > f.size() || !w || !h) return false;
+			// No sums that can wrap round: size_t is 32 bits on the Q2.
+			if (at > f.size() || size > f.size() - at || !w || !h || w > 1024 || h > 1024) return false;
 			std::vector<unsigned char> raw((size_t)w * h * channels);
 			uLongf len = raw.size();
 			if (uncompress(raw.data(), &len, f.data() + at, size) != Z_OK || len != raw.size()) return false;
@@ -1574,7 +1610,8 @@ const SlotScene &LoadSlotScene()
 		scene.seat_x = (int16_t)u16(), scene.seat_y = (int16_t)u16(), scene.slot_y = u16(), scene.hover_y = u16();
 		scene.led_x = u16(), scene.led_y = u16(), scene.led_w = u16(), scene.led_h = u16();
 		u32v();
-		if (at > f.size() || scene.lx + scene.lw > scene.cw || scene.ly + scene.lh > scene.ch) continue;
+		if (at > f.size() || !scene.lw || !scene.lh || scene.lw > kW || scene.lh > kH || scene.led_w > kW || scene.led_h > kH ||
+		     scene.lx + scene.lw > scene.cw || scene.ly + scene.lh > scene.ch) continue;
 		scene.ok = true;
 		printf("[q2-n64] cartridge scene %s\n", path.c_str());
 		break;
@@ -1839,7 +1876,7 @@ void PlayCartridgeInsert(const fs::path &rom, bool from_cover)
 		{
 			const unsigned a = std::min(256u, (ms - kSeat) * 256 / 280);
 			TextCentred(kW / 2, 18, title.c_str(), Mix(backdrop, ink, a), 20);
-			TextCentred(kW / 2, 46, "Loading...", Mix(backdrop, ink_dim, a), 16);
+			TextCentred(kW / 2, 46, T("Loading..."), Mix(backdrop, ink_dim, a), 16);
 		}
 		q2_present();
 
@@ -1860,7 +1897,7 @@ void PlayCartridgeInsert(const fs::path &rom, bool from_cover)
 void ShowMessage(const char *title, const char *line)
 {
 	DrawFrame("N64", nullptr);
-	TextCentred(kW / 2, 130, title, kN64Yellow, 20);
+	TextCentred(kW / 2, 130, T(title), kN64Yellow, 20);
 	if (line) TextCentred(kW / 2, 164, Fit(line, 16, kW - 60).c_str(), kText);
 	q2_present();
 }
@@ -2082,6 +2119,7 @@ int main(int argc, char **argv)
 		printf("[q2-n64] %s, version %s, uid %d, exe %s\n", when, Q2N64_VERSION, (int)getuid(), gAppDir.c_str());
 		for (int i = 1; i < argc; ++i) printf("[q2-n64] arg %d: %s\n", i, argv[i]);
 	}
+	q2l_init_app();   // the language Q2 Pod is set to; English without one
 	gRomDir = onCard ? fs::path("/mnt/mmc/.emuhub/ROMs/n64") : gDataDir / "ROMs";
 	gStateDir = gDataDir / "SaveStates";
 	std::error_code ec;
@@ -2128,7 +2166,7 @@ int main(int argc, char **argv)
 				printf("[q2-n64]   screen: %s\n", stats);
 				break;
 			}
-	ShowMessage("N64", "Starting...");
+	ShowMessage("N64", T("Starting..."));
 
 	printf("[q2-n64] starting the emulator\n");
 	if (!System_Init())
@@ -2150,6 +2188,7 @@ int main(int argc, char **argv)
 		else ShowMessage("Loading", rom.stem().string().c_str());
 		if (q2_quitting) break;
 		printf("[q2-n64] opening %s\n", rom.c_str());
+		cover_release();   // the covers' memory goes to the game; they are read again from the cache
 		gQuitGame = false;
 		// The renderer takes its screen size when the game opens.
 		Q2_AllocateFrameBuffers(ResolutionWidth(), ResolutionWidth() * 3 / 4);

@@ -49,7 +49,11 @@ bool Q2_PlayIntro(const char *path)
 	if (!f) return false;
 	Header h;
 	const bool ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "Q2V1", 4) && h.width && h.height &&
-	                h.width <= kViewW && h.height <= kViewH && h.fps_num && h.fps_den && h.channels == 2;
+	                h.width <= kViewW && h.height <= kViewH && h.fps_num && h.fps_den && h.channels == 2 &&
+	                // At most five minutes of sound at a rate the Q2 plays: a damaged header asked for
+	                // gigabytes, and the player stopped at the allocation.
+	                (!h.audio_frames || (h.audio_rate >= 8000 && h.audio_rate <= 192000 &&
+	                                     h.audio_frames / h.audio_rate <= 300));
 	if (!ok)
 	{
 		fprintf(stderr, "[q2-n64] %s isn't a Q2V1 intro\n", path);

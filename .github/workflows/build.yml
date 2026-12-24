@@ -21,6 +21,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+      - name: Languages (every text in each, and a damaged file is refused)
+        run: |
+          python3 tools/langpack.py check
+          cc -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc/SysQ2 tests/lang_check.c src/SysQ2/q2_lang.c -o /tmp/lang-check
+          /tmp/lang-check lang
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev
       - name: Sources
